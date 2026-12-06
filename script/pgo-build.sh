@@ -18,10 +18,15 @@
 # stage 1 is instrumented and optimized: the runtime and kernel (C++), the generated C code of the
 # compiler and standard library, and mimalloc.
 #
-# Requirements: a clang-based build (`clang`/`clang++`, see `CMAKE_C_COMPILER`/`CMAKE_CXX_COMPILER`),
-# `lld`, and the `llvm-profdata` of the same LLVM version (`PROFDATA`, default: next to `clang` on
-# `PATH`; with `BOLT=1` also `llvm-bolt` and `merge-fdata`, see `BOLT_BIN`). Extra arguments are
-# passed to both `cmake` invocations. As the script sets
+# Requirements: clang, lld, `llvm-ar`/`llvm-ranlib` (ThinLTO puts LLVM bitcode into the static
+# libraries) and `llvm-profdata`, all of the same LLVM version (with `BOLT=1` also `llvm-bolt` and
+# `merge-fdata`, see `BOLT_BIN`). They are taken from the environment variables `CC`, `CXX`, `LLD`,
+# `LLVM_AR`, `LLVM_RANLIB` and `PROFDATA`, defaulting to the versioned binaries of `LLVM_VERSION`
+# (default 21, e.g. `clang-21`, `ld.lld-21`) if present on `PATH`, else to the unversioned ones.
+# `ARCH_CFLAGS` is added to the compiler flags of both builds (default: `-mcpu=native` on aarch64,
+# nothing elsewhere). Set `PREV_STAGE0` to the `stage0` directory of an existing build (configured
+# with the same compilers) to build both stage 1 variants from it instead of building stage 0 twice.
+# Extra arguments are passed to both `cmake` invocations. As the script sets
 # `LEAN_EXTRA_LINKER_FLAGS` itself, pass any additional linker flags in the environment variable
 # `EXTRA_LINKER_FLAGS` instead of as a `cmake` argument.
 set -euo pipefail
@@ -35,9 +40,24 @@ ROOT=$(realpath -m "$1")
 TRAIN=$2
 shift 2
 SRC=$(cd "$(dirname "$0")/.." && pwd)
-PROFDATA=${PROFDATA:-$(dirname "$(command -v clang)")/llvm-profdata}
+LLVM_VERSION=${LLVM_VERSION:-21}
+# the versioned LLVM tool `$1-$LLVM_VERSION` if it is on `PATH`, else `$1`
+llvm_tool() { command -v "$1-$LLVM_VERSION" || command -v "$1" || echo "$1"; }
+CC=${CC:-$(llvm_tool clang)}
+CXX=${CXX:-$(llvm_tool clang++)}
+LLD=${LLD:-$(llvm_tool ld.lld)}
+LLVM_AR=${LLVM_AR:-$(llvm_tool llvm-ar)}
+LLVM_RANLIB=${LLVM_RANLIB:-$(llvm_tool llvm-ranlib)}
+PROFDATA=${PROFDATA:-$(llvm_tool llvm-profdata)}
+if [[ -z "${ARCH_CFLAGS+set}" ]]; then
+  case "$(uname -m)" in
+    aarch64|arm64) ARCH_CFLAGS="-mcpu=native" ;;
+    *) ARCH_CFLAGS="" ;;
+  esac
+fi
+PREV_STAGE0=${PREV_STAGE0:-}
 BOLT=${BOLT:-0}
-BOLT_BIN=${BOLT_BIN:-$(dirname "$(command -v clang)")}
+BOLT_BIN=${BOLT_BIN:-$(dirname "$(realpath "$(command -v "$CC")")")}
 EXTRA_LINKER_FLAGS=${EXTRA_LINKER_FLAGS:-}
 JOBS=${JOBS:-$(nproc)}
 LTO_JOBS=${LTO_JOBS:-$JOBS}
@@ -50,14 +70,21 @@ mkdir -p "$ROOT"
 PGO_WARN="-Wno-profile-instr-out-of-date -Wno-profile-instr-unprofiled"
 
 configure() {
-  local dir=$1 cflags=$2 ldflags=$3
+  local dir=$1 cflags="$ARCH_CFLAGS $2" ldflags=$3
   shift 3
+  local prev=()
+  [[ -n "$PREV_STAGE0" ]] && prev=(-DSTAGE1_PREV_STAGE="$(realpath "$PREV_STAGE0")")
   cmake -S "$SRC" -B "$dir" --preset release \
+    -DCMAKE_C_COMPILER="$CC" -DCMAKE_CXX_COMPILER="$CXX" \
+    -DCMAKE_AR="$LLVM_AR" -DCMAKE_RANLIB="$LLVM_RANLIB" \
     -DLEAN_EXTRA_CXX_FLAGS="$cflags" \
     -DLEANC_EXTRA_CC_FLAGS="$cflags" \
-    -DLEAN_EXTRA_LINKER_FLAGS="-fuse-ld=lld $ldflags $EXTRA_LINKER_FLAGS" \
-    "$@"
+    -DLEAN_EXTRA_LINKER_FLAGS="-fuse-ld=lld --ld-path=$LLD $ldflags $EXTRA_LINKER_FLAGS" \
+    "${prev[@]}" "$@"
 }
+
+echo "== toolchain: CC=$CC CXX=$CXX LLD=$LLD AR=$LLVM_AR PROFDATA=$PROFDATA ARCH_CFLAGS='$ARCH_CFLAGS'"
+echo "== jobs: JOBS=$JOBS LTO_JOBS=$LTO_JOBS${PREV_STAGE0:+, stage 0 from $PREV_STAGE0}"
 
 echo "== [1/4] instrumented build in $ROOT/pgo-gen"
 rm -rf "$RAW"

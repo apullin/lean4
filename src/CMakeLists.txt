@@ -664,7 +664,16 @@ if(MULTI_THREAD AND NOT MSVC AND NOT CMAKE_SYSTEM_NAME MATCHES "Darwin")
 endif()
 
 # Git HASH
-if(USE_GITHASH)
+# `LEAN_GITHASH_OVERRIDE` embeds the given hash instead of the git revision, e.g. to build a patched
+# toolchain that stays compatible with `.olean` files of the release it is based on (whose header
+# records the release's githash, checked under `CHECK_OLEAN_VERSION`, and which Lake compares to
+# decide whether to rebuild). Pass `-DSTAGE0_LEAN_GITHASH_OVERRIDE=...` as well, as stage 0 writes the
+# `.olean` files of stage 1.
+set(LEAN_GITHASH_OVERRIDE "" CACHE STRING "githash to embed instead of the git revision")
+if(LEAN_GITHASH_OVERRIDE)
+  set(GIT_SHA1 "${LEAN_GITHASH_OVERRIDE}")
+  message(STATUS "git commit sha1 (override): ${GIT_SHA1}")
+elseif(USE_GITHASH)
   include(GetGitRevisionDescription)
   get_git_head_revision(GIT_REFSPEC GIT_SHA1 ALLOW_LOOKING_ABOVE_CMAKE_SOURCE_DIR)
   if(GIT_SHA1 MATCHES "GITDIR-NOTFOUND")
