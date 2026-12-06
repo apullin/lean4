@@ -154,8 +154,20 @@ inline bool has_fvar(expr const & e) {
     lean_assert(r == has_fvar_core(e)); // ensure the C++ implementation matches the Lean one.
     return r;
 }
-bool has_univ_param(expr const & e);
-unsigned get_loose_bvar_range(expr const & e);
+/* This is the implementation in Lean */
+bool has_univ_param_core(expr const & e);
+inline bool has_univ_param(expr const & e) {
+    bool r = ((get_data(e) >> 43) & 1) == 1;
+    lean_assert(r == has_univ_param_core(e)); // ensure the C++ implementation matches the Lean one.
+    return r;
+}
+/* This is the implementation in Lean */
+unsigned get_loose_bvar_range_core(expr const & e);
+inline unsigned get_loose_bvar_range(expr const & e) {
+    unsigned r = static_cast<unsigned>(get_data(e) >> 44);
+    lean_assert(r == get_loose_bvar_range_core(e)); // ensure the C++ implementation matches the Lean one.
+    return r;
+}
 
 struct expr_hash { unsigned operator()(expr const & e) const { return hash(e); } };
 struct expr_pair_hash {
@@ -254,7 +266,18 @@ inline expr const &    app_arg(expr const & e)               { lean_assert(is_ap
 inline name const &    binding_name(expr const & e)          { lean_assert(is_binding(e)); return static_cast<name const &>(cnstr_get_ref(e, 0)); }
 inline expr const &    binding_domain(expr const & e)        { lean_assert(is_binding(e)); return static_cast<expr const &>(cnstr_get_ref(e, 1)); }
 inline expr const &    binding_body(expr const & e)          { lean_assert(is_binding(e)); return static_cast<expr const &>(cnstr_get_ref(e, 2)); }
-binder_info binding_info(expr const & e);
+/* This is the implementation in Lean */
+binder_info binding_info_core(expr const & e);
+inline binder_info binding_info(expr const & e) {
+    /* `Expr.lam` and `Expr.forallE` store their three object fields, then the cached `Expr.Data`
+       (`uint64`), then the `BinderInfo` (`uint8`). Like `Expr.binderInfo`, return the default
+       binder info for any other kind of expression. */
+    binder_info r = is_binding(e) ?
+        static_cast<binder_info>(lean_ctor_get_uint8(e.raw(), 3*sizeof(object*) + sizeof(uint64_t))) :
+        binder_info::Default;
+    lean_assert(r == binding_info_core(e)); // ensure the C++ implementation matches the Lean one.
+    return r;
+}
 inline name const &    let_name(expr const & e)              { lean_assert(is_let(e)); return static_cast<name const &>(cnstr_get_ref(e, 0)); }
 inline expr const &    let_type(expr const & e)              { lean_assert(is_let(e)); return static_cast<expr const &>(cnstr_get_ref(e, 1)); }
 inline expr const &    let_value(expr const & e)             { lean_assert(is_let(e)); return static_cast<expr const &>(cnstr_get_ref(e, 2)); }
