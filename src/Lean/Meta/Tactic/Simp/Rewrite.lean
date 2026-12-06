@@ -161,26 +161,26 @@ private def tryTheoremCore (lhs : Expr) (xs : Array Expr) (bis : Array BinderInf
       return none
   /- Check whether we need something more sophisticated here.
      This simple approach was good enough for Mathlib 3 -/
-  let mut extraArgs := #[]
-  let mut e := e
-  for _ in *...numExtraArgs do
-    extraArgs := extraArgs.push e.appArg!
-    e := e.appFn!
-  extraArgs := extraArgs.reverse
+  let origE := e
+  let e := if numExtraArgs == 0 then e else e.stripArgsN numExtraArgs
   match (← go e) with
   | none => return none
   | some r =>
     if (← hasAssignableMVar r.expr) then
       trace[Meta.Tactic.simp.rewrite] "{← ppSimpTheorem thm}, resulting expression has unassigned metavariables"
       return none
-    r.addExtraArgs extraArgs
+    if numExtraArgs == 0 then
+      return some r
+    else
+      r.addExtraArgs (origE.getAppArgsN numExtraArgs)
 
 def tryTheoremWithExtraArgs? (e : Expr) (thm : SimpTheorem) (numExtraArgs : Nat) : SimpM (Option Result) :=
   withNewMCtxDepth do
     let val  ← thm.getValue
     let type ← inferType val
     let (xs, bis, type) ← forallMetaTelescopeReducing type
-    let type ← whnf (← instantiateMVars type)
+    let type ← instantiateMVars type
+    let type ← if type.isAppOfArity ``Eq 3 then pure type else whnf type
     let lhs := type.appFn!.appArg!
     tryTheoremCore lhs xs bis val type e thm numExtraArgs
 
@@ -189,7 +189,8 @@ def tryTheorem? (e : Expr) (thm : SimpTheorem) : SimpM (Option Result) := do
     let val  ← thm.getValue
     let type ← inferType val
     let (xs, bis, type) ← forallMetaTelescopeReducing type
-    let type ← whnf (← instantiateMVars type)
+    let type ← instantiateMVars type
+    let type ← if type.isAppOfArity ``Eq 3 then pure type else whnf type
     let lhs := type.appFn!.appArg!
     match (← tryTheoremCore lhs xs bis val type e thm 0) with
     | some result => return some result

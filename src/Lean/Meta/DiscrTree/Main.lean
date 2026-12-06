@@ -347,90 +347,74 @@ def insertIfSpecific [BEq α] (d : DiscrTree α) (e : Expr) (v : α) (noIndexAtA
   else
     return d.insertKeyValue keys v
 
-private def getKeyArgs (e : Expr) (isMatch root : Bool) : MetaM (Key × Array Expr) := do
+private def pushAppRevArgs (todo : Array Expr) : Expr → Array Expr
+  | .app f a => pushAppRevArgs (todo.push a) f
+  | _        => todo
+
+private def pushKeyRevArgs (todo : Array Expr) (k : Key) (e : Expr) : Array Expr :=
+  match k with
+  | .const _ _ | .fvar _ _ => pushAppRevArgs todo e
+  | .proj _ _ _ =>
+    match e.getAppFn with
+    | .proj _ _ a => pushAppRevArgs (todo.push a) e
+    | _           => pushAppRevArgs todo e
+  | .arrow =>
+    match e.getAppFn with
+    | .forallE _ d _ _ => todo.push d
+    | _                => todo
+  | _ => todo
+
+private def getKeyReduced (e : Expr) (isMatch root : Bool) : MetaM (Key × Expr) := do
   let e ← reduceDT e root
   unless root do
     -- See pushArgs
     if let some v := toNatLit? e then
-      return (.lit v, #[])
+      return (.lit v, e)
   match e.getAppFn with
-  | .lit v         => return (.lit v, #[])
+  | .lit v         => return (.lit v, e)
   | .const c _     =>
     if (← getConfig).isDefEqStuckEx && e.hasExprMVar then
       if (← isReducible c) then
-        /- `e` is a term `c ...` s.t. `c` is reducible and `e` has metavariables, but it was not unfolded.
-           This can happen if the metavariables in `e` are "blocking" smart unfolding.
-           If `isDefEqStuckEx` is enabled, then we must throw the `isDefEqStuck` exception to postpone TC resolution.
-           Here is an example. Suppose we have
-           ```
-            inductive Ty where
-              | bool | fn (a ty : Ty)
-
-
-            @[reducible] def Ty.interp : Ty → Type
-              | bool   => Bool
-              | fn a b => a.interp → b.interp
-           ```
-           and we are trying to synthesize `BEq (Ty.interp ?m)`
-        -/
         Meta.throwIsDefEqStuck
       else if let some matcherInfo := isMatcherAppCore? (← getEnv) e then
-        -- A matcher application is stuck is one of the discriminants has a metavariable
         let args := e.getAppArgs
         for arg in args[matcherInfo.getFirstDiscrPos...(matcherInfo.getFirstDiscrPos + matcherInfo.numDiscrs)] do
           if arg.hasExprMVar then
             Meta.throwIsDefEqStuck
       else if (← isRec c) then
-        /- Similar to the previous case, but for `match` and recursor applications. It may be stuck (i.e., did not reduce)
-           because of metavariables. -/
         Meta.throwIsDefEqStuck
     let nargs := e.getAppNumArgs
-    return (.const c nargs, e.getAppRevArgs)
+    return (.const c nargs, e)
   | .fvar fvarId   =>
     let nargs := e.getAppNumArgs
-    return (.fvar fvarId nargs, e.getAppRevArgs)
+    return (.fvar fvarId nargs, e)
   | .mvar mvarId   =>
     if isMatch then
-      return (.other, #[])
+      return (.other, e)
     else do
       let cfg ← getConfig
       if cfg.isDefEqStuckEx then
-        /-
-          When the configuration flag `isDefEqStuckEx` is set to true,
-          we want `isDefEq` to throw an exception whenever it tries to assign
-          a read-only metavariable.
-          This feature is useful for type class resolution where
-          we may want to notify the caller that the TC problem may be solvable
-          later after it assigns `?m`.
-          The method `DiscrTree.getUnify e` returns candidates `c` that may "unify" with `e`.
-          That is, `isDefEq c e` may return true. Now, consider `DiscrTree.getUnify d (Add ?m)`
-          where `?m` is a read-only metavariable, and the discrimination tree contains the keys
-          `HadAdd Nat` and `Add Int`. If `isDefEqStuckEx` is set to true, we must treat `?m` as
-          a regular metavariable here, otherwise we return the empty set of candidates.
-          This is incorrect because it is equivalent to saying that there is no solution even if
-          the caller assigns `?m` and try again. -/
-        return (.star, #[])
+        return (.star, e)
       else if (← mvarId.isReadOnlyOrSyntheticOpaque) then
-        return (.other, #[])
+        return (.other, e)
       else
-        return (.star, #[])
-  | .proj s i a .. =>
+        return (.star, e)
+  | .proj s i _ .. =>
     let nargs := e.getAppNumArgs
-    return (.proj s i nargs, #[a] ++ e.getAppRevArgs)
-  | .forallE _ d _ _ => return (.arrow, #[d])
-  | _ => return (.other, #[])
+    return (.proj s i nargs, e)
+  | .forallE .. => return (.arrow, e)
+  | _ => return (.other, e)
 
-private abbrev getMatchKeyArgs (e : Expr) (root : Bool) : MetaM (Key × Array Expr) :=
-  getKeyArgs e (isMatch := true) (root := root)
+private abbrev getMatchKeyReduced (e : Expr) (root : Bool) : MetaM (Key × Expr) :=
+  getKeyReduced e (isMatch := true) (root := root)
 
-private abbrev getUnifyKeyArgs (e : Expr) (root : Bool) : MetaM (Key × Array Expr) :=
-  getKeyArgs e (isMatch := false) (root := root)
+private abbrev getUnifyKeyReduced (e : Expr) (root : Bool) : MetaM (Key × Expr) :=
+  getKeyReduced e (isMatch := false) (root := root)
 
 private def getStarResult (d : DiscrTree α) : Array α :=
-  let result : Array α := .mkEmpty initCapacity
   match d.root.find? .star with
-  | none                  => result
-  | some (.node vs _) => result ++ vs
+  | none              => #[]
+  | some (.node vs _) => vs
 
 private abbrev findKey (cs : Array (Key × Trie α)) (k : Key) : Option (Key × Trie α) :=
   cs.binSearch (k, default) (fun a b => a.1 < b.1)
@@ -439,43 +423,43 @@ private partial def getMatchLoop (todo : Array Expr) (c : Trie α) (result : Arr
   match c with
   | .node vs cs =>
     if todo.isEmpty then
-      return result ++ vs
+      return if vs.isEmpty then result else result ++ vs
     else if cs.isEmpty then
       return result
     else
       let e     := todo.back!
       let todo  := todo.pop
       let first := cs[0]! /- Recall that `Key.star` is the minimal key -/
-      let (k, args) ← getMatchKeyArgs e (root := false)
-      /- We must always visit `Key.star` edges since they are wildcards.
-         Thus, `todo` is not used linearly when there is `Key.star` edge
-         and there is an edge for `k` and `k != Key.star`. -/
-      let visitStar (result : Array α) : MetaM (Array α) :=
-        if first.1 == .star then
-          getMatchLoop todo first.2 result
-        else
-          return result
-      let visitNonStar (k : Key) (args : Array Expr) (result : Array α) : MetaM (Array α) :=
-        match findKey cs k with
-        | none   => return result
-        | some c => getMatchLoop (todo ++ args) c.2 result
-      let result ← visitStar result
-      match k with
-      | .star  => return result
-      | _      => visitNonStar k args result
+      if cs.size == 1 && first.1 == .star && (!e.hasExprMVar || !(← getConfig).isDefEqStuckEx) then
+        getMatchLoop todo first.2 result
+      else
+        let (k, eRed) ← getMatchKeyReduced e (root := false)
+        let visitStar (result : Array α) : MetaM (Array α) :=
+          if first.1 == .star then
+            getMatchLoop todo first.2 result
+          else
+            return result
+        let visitNonStar (k : Key) (eRed : Expr) (result : Array α) : MetaM (Array α) :=
+          match findKey cs k with
+          | none   => return result
+          | some c => getMatchLoop (pushKeyRevArgs todo k eRed) c.2 result
+        let result ← visitStar result
+        match k with
+        | .star  => return result
+        | _      => visitNonStar k eRed result
 
-private def getMatchRoot (d : DiscrTree α) (k : Key) (args : Array Expr) (result : Array α) : MetaM (Array α) :=
+private def getMatchRoot (d : DiscrTree α) (k : Key) (eRed : Expr) (result : Array α) : MetaM (Array α) :=
   match d.root.find? k with
   | none   => return result
-  | some c => getMatchLoop args c result
+  | some c => getMatchLoop (pushKeyRevArgs (.mkEmpty initCapacity) k eRed) c result
 
 private def getMatchCore (d : DiscrTree α) (e : Expr) : MetaM (Key × Array α) :=
   withReducible do
     let result := getStarResult d
-    let (k, args) ← getMatchKeyArgs e (root := true)
+    let (k, eRed) ← getMatchKeyReduced e (root := true)
     match k with
     | .star  => return (k, result)
-    | _      => return (k, (← getMatchRoot d k args result))
+    | _      => return (k, (← getMatchRoot d k eRed result))
 
 /--
   Find values that match `e` in `d`.
@@ -488,7 +472,7 @@ def getMatch (d : DiscrTree α) (e : Expr) : MetaM (Array α) :=
   We store the number of ignored arguments in the result.-/
 partial def getMatchWithExtra (d : DiscrTree α) (e : Expr) : MetaM (Array (α × Nat)) := do
   let (k, result) ← getMatchCore d e
-  let result := result.map (·, 0)
+  let result := if result.isEmpty then #[] else result.map (·, 0)
   if !e.isApp then
     return result
   else if !(← mayMatchPrefix k) then
@@ -509,7 +493,8 @@ where
     | _               => return false
 
   go (e : Expr) (numExtra : Nat) (result : Array (α × Nat)) : MetaM (Array (α × Nat)) := do
-    let result := result ++ (← getMatchCore d e).2.map (., numExtra)
+    let extra := (← getMatchCore d e).2
+    let result := if extra.isEmpty then result else result ++ extra.map (., numExtra)
     if e.isApp then
       go e.appFn! (numExtra + 1) result
     else
@@ -566,14 +551,14 @@ def getMatchLiberal (d : DiscrTree α) (e : Expr) : MetaM (Array α × Nat) := d
 
 partial def getUnify (d : DiscrTree α) (e : Expr) : MetaM (Array α) :=
   withReducible do
-    let (k, args) ← getUnifyKeyArgs e (root := true)
+    let (k, eRed) ← getUnifyKeyReduced e (root := true)
     match k with
     | .star => d.root.foldlM (init := #[]) fun result k c => process k.arity #[] c result
     | _ =>
       let result := getStarResult d
       match d.root.find? k with
       | none   => return result
-      | some c => process 0 args c result
+      | some c => process 0 (pushKeyRevArgs (.mkEmpty initCapacity) k eRed) c result
 where
   process (skip : Nat) (todo : Array Expr) (c : Trie α) (result : Array α) : MetaM (Array α) := do
     match skip, c with
@@ -584,25 +569,28 @@ where
         cs.foldlM (init := result) fun result ⟨k, c⟩ => process (skip + k.arity) todo c result
     | 0, .node vs cs => do
       if todo.isEmpty then
-        return result ++ vs
+        return if vs.isEmpty then result else result ++ vs
       else if cs.isEmpty then
         return result
       else
         let e     := todo.back!
         let todo  := todo.pop
-        let (k, args) ← getUnifyKeyArgs e (root := false)
-        let visitStar (result : Array α) : MetaM (Array α) :=
-          let first := cs[0]!
-          if first.1 == .star then
-            process 0 todo first.2 result
-          else
-            return result
-        let visitNonStar (k : Key) (args : Array Expr) (result : Array α) : MetaM (Array α) :=
-          match findKey cs k with
-          | none   => return result
-          | some c => process 0 (todo ++ args) c.2 result
-        match k with
-        | .star  => cs.foldlM (init := result) fun result ⟨k, c⟩ => process k.arity todo c result
-        | _      => visitNonStar k args (← visitStar result)
+        let first := cs[0]!
+        if cs.size == 1 && first.1 == .star && (!e.hasExprMVar || !(← getConfig).isDefEqStuckEx) then
+          process 0 todo first.2 result
+        else
+          let (k, eRed) ← getUnifyKeyReduced e (root := false)
+          let visitStar (result : Array α) : MetaM (Array α) :=
+            if first.1 == .star then
+              process 0 todo first.2 result
+            else
+              return result
+          let visitNonStar (k : Key) (eRed : Expr) (result : Array α) : MetaM (Array α) :=
+            match findKey cs k with
+            | none   => return result
+            | some c => process 0 (pushKeyRevArgs todo k eRed) c.2 result
+          match k with
+          | .star  => cs.foldlM (init := result) fun result ⟨k, c⟩ => process k.arity todo c result
+          | _      => visitNonStar k eRed (← visitStar result)
 
 end Lean.Meta.DiscrTree
