@@ -153,6 +153,19 @@ private def findInterpDecl (env : Environment) (declName : Name) : Option Decl :
     findAtSorted? (declMapExt.getModuleEntries env modIdx) declName
   | none => declMapExt.getState env |>.find? declName
 
+/--
+For declarations found by `getModuleIdxFor?`, the result of `findInterpDecl` only depends on the data
+of the imported modules and on whether the environment is exporting, which this function returns.
+The interpreter uses it to share lookups of imported declarations between its instances.
+-/
+@[export lean_ir_interp_imported_decls_key]
+private def interpImportedDeclsKey (env : Environment) : Array ModuleData × Bool :=
+  (env.header.moduleData, env.isExporting)
+
+@[export lean_ir_is_imported_decl]
+private def isImportedDecl (env : Environment) (declName : Name) : Bool :=
+  (env.getModuleIdxFor? declName).isSome
+
 /-- Like ``findInterpDecl env (declName ++ `_boxed)`` but with optimized negative lookup. -/
 @[export lean_ir_find_env_decl_boxed]
 private def findInterpDeclBoxed (env : Environment) (declName : Name) : Option Decl :=
