@@ -955,6 +955,322 @@ private def cacheResult (cacheKey : SynthInstanceCacheKey) (kind : PreprocessKin
     else
       modify fun s => { s with cache.synthInstance := s.cache.synthInstance.insert cacheKey (some abstResult) }
 
+set_option compiler.ignoreBorrowAnnotation true in
+@[extern "lean_get_unification_hints_state"]
+private opaque getUnificationHintsState : Environment → NonScalar
+
+/-!
+Process-global cross-command cache for metavariable-free `synthInstance` queries.
+
+`Meta.State.cache.synthInstance` starts empty on every top-level command and async proof task.
+We maintain a 64-way sharded persistent cache keyed by the active environment extensions
+(`instanceExtension`, `reducibilityExtraExt`, `reducibilityCoreExt`, `classExtension`,
+`unificationHintExtension`), relevant synthesis options, and the α-canonicalized reachable
+`cdecl` slice of `(localInsts, cacheKeyType)`. Holding the extension state objects inside each
+cache key prevents pointer recycling (ABA) while allowing O(1) pointer-equality checks.
+-/
+
+private def globalWildName : Name := `__wild__
+private def globalCanonPrefix : Name := `_tc_gcanon
+private def numGlobalSynthShards : Nat := 64
+private def maxGlobalSynthShardEntries : Nat := 8192
+
+private builtin_initialize globalCanonFVars : Array Expr ←
+  pure <| Array.ofFn (n := 128) fun i => mkFVar { name := Name.mkNum globalCanonPrefix i.val }
+
+@[inline] private def mkGlobalCanonFVar (idx : Nat) : Expr :=
+  if h : idx < globalCanonFVars.size then
+    globalCanonFVars[idx]
+  else
+    mkFVar { name := Name.mkNum globalCanonPrefix idx }
+
+private structure GlobalSynthEnvState where
+  insts     : Instances
+  redExtra  : SMap Name ReducibilityStatus
+  redCore   : NameMap ReducibilityStatus
+  classes   : ClassState
+  unifHints : NonScalar
+
+@[inline] private def GlobalSynthEnvState.ptrEq (a b : GlobalSynthEnvState) : Bool :=
+  unsafe (
+    _root_.ptrEq a.insts b.insts &&
+    _root_.ptrEq a.redExtra b.redExtra &&
+    _root_.ptrEq a.redCore b.redCore &&
+    _root_.ptrEq a.classes b.classes &&
+    _root_.ptrEq a.unifHints b.unifHints
+  )
+
+@[inline] private def GlobalSynthEnvState.ptrHash (s : GlobalSynthEnvState) : UInt64 :=
+  unsafe (
+    let h := (ptrAddrUnsafe s.insts).toUInt64
+    let h := mixHash h (ptrAddrUnsafe s.redExtra).toUInt64
+    let h := mixHash h (ptrAddrUnsafe s.redCore).toUInt64
+    let h := mixHash h (ptrAddrUnsafe s.classes).toUInt64
+    mixHash h (ptrAddrUnsafe s.unifHints).toUInt64
+  )
+
+private partial def exprArrayEqual (as bs : Array Expr) : Bool :=
+  if as.size != bs.size then
+    false
+  else
+    let sz := as.size
+    let rec loop (i : Nat) : Bool :=
+      if i < sz then
+        if Expr.equal as[i]! bs[i]! then
+          loop (i + 1)
+        else
+          false
+      else
+        true
+    loop 0
+
+private structure GlobalSynthCacheKey where
+  keyHash         : UInt64
+  cfgPacked       : UInt64
+  envState        : GlobalSynthEnvState
+  canonQueryType  : Expr
+  canonLocalInsts : Array (Nat × Name)
+  canonDeclTypes  : Array Expr
+
+private instance : Hashable GlobalSynthCacheKey where
+  hash k := k.keyHash
+
+private instance : BEq GlobalSynthCacheKey where
+  beq a b :=
+    a.keyHash == b.keyHash &&
+    a.cfgPacked == b.cfgPacked &&
+    GlobalSynthEnvState.ptrEq a.envState b.envState &&
+    Expr.equal a.canonQueryType b.canonQueryType &&
+    a.canonLocalInsts == b.canonLocalInsts &&
+    exprArrayEqual a.canonDeclTypes b.canonDeclTypes
+
+private structure GlobalSynthShard where
+  map  : PersistentHashMap GlobalSynthCacheKey (Option Expr) := {}
+  size : Nat := 0
+
+private builtin_initialize globalSynthCacheShards : Array (IO.Ref GlobalSynthShard) ← do
+  let mut shards := Array.mkEmpty numGlobalSynthShards
+  for _ in *...numGlobalSynthShards do
+    shards := shards.push (← IO.mkRef {})
+  return shards
+
+private structure GlobalCanonCtx where
+  fvars          : Array FVarId := .mkEmpty 16
+  canonDeclTypes : Array Expr   := .mkEmpty 16
+
+mutual
+private partial def internGlobalFVar? (fvarId : FVarId) (st : GlobalCanonCtx) : MetaM (Option (Nat × GlobalCanonCtx)) := do
+  let rec findIdx (i : Nat) : Option Nat :=
+    if h : i < st.fvars.size then
+      if st.fvars[i] == fvarId then some i else findIdx (i + 1)
+    else
+      none
+  if let some idx := findIdx 0 then
+    return some (idx, st)
+  else
+    let some decl := (← getLCtx).find? fvarId | return none
+    if decl.hasValue then
+      return none
+    let declType ← if decl.type.hasMVar then instantiateMVars decl.type else pure decl.type
+    if declType.hasMVar then
+      return none
+    let some (canonTy, st) ← canonGlobalExpr? declType st | return none
+    let idx := st.fvars.size
+    let st := { fvars := st.fvars.push fvarId, canonDeclTypes := st.canonDeclTypes.push canonTy }
+    return some (idx, st)
+
+private partial def canonGlobalExpr? (e : Expr) (st : GlobalCanonCtx) : MetaM (Option (Expr × GlobalCanonCtx)) := do
+  if !e.hasFVar then
+    return some (e, st)
+  else match e with
+    | .fvar fvarId =>
+      if fvarId.name == globalWildName then
+        return some (e, st)
+      else
+        match (← internGlobalFVar? fvarId st) with
+        | some (idx, st) => return some (mkGlobalCanonFVar idx, st)
+        | none => return none
+    | .app f a =>
+      let some (f', st) ← canonGlobalExpr? f st | return none
+      let some (a', st) ← canonGlobalExpr? a st | return none
+      return some (e.updateApp! f' a', st)
+    | .forallE _ d b _ =>
+      let some (d', st) ← canonGlobalExpr? d st | return none
+      let some (b', st) ← canonGlobalExpr? b st | return none
+      return some (e.updateForallE! d' b', st)
+    | .lam _ d b _ =>
+      let some (d', st) ← canonGlobalExpr? d st | return none
+      let some (b', st) ← canonGlobalExpr? b st | return none
+      return some (e.updateLambdaE! d' b', st)
+    | .letE _ t v b _ =>
+      let some (t', st) ← canonGlobalExpr? t st | return none
+      let some (v', st) ← canonGlobalExpr? v st | return none
+      let some (b', st) ← canonGlobalExpr? b st | return none
+      return some (e.updateLetE! t' v' b', st)
+    | .mdata _ b =>
+      let some (b', st) ← canonGlobalExpr? b st | return none
+      return some (e.updateMData! b', st)
+    | .proj _ _ b =>
+      let some (b', st) ← canonGlobalExpr? b st | return none
+      return some (e.updateProj! b', st)
+    | _ => return some (e, st)
+end
+
+private partial def canonResultExpr? (fvars : Array FVarId) (e : Expr) : Option Expr := do
+  if !e.hasFVar then
+    return e
+  else match e with
+    | .fvar fvarId =>
+      let rec findIdx (i : Nat) : Option Nat :=
+        if h : i < fvars.size then
+          if fvars[i] == fvarId then some i else findIdx (i + 1)
+        else
+          none
+      let idx ← findIdx 0
+      return mkGlobalCanonFVar idx
+    | .app f a =>
+      return e.updateApp! (← canonResultExpr? fvars f) (← canonResultExpr? fvars a)
+    | .forallE _ d b _ =>
+      return e.updateForallE! (← canonResultExpr? fvars d) (← canonResultExpr? fvars b)
+    | .lam _ d b _ =>
+      return e.updateLambdaE! (← canonResultExpr? fvars d) (← canonResultExpr? fvars b)
+    | .letE _ t v b _ =>
+      return e.updateLetE! (← canonResultExpr? fvars t) (← canonResultExpr? fvars v) (← canonResultExpr? fvars b)
+    | .mdata _ b =>
+      return e.updateMData! (← canonResultExpr? fvars b)
+    | .proj _ _ b =>
+      return e.updateProj! (← canonResultExpr? fvars b)
+    | _ => return e
+
+private partial def decanonResultExpr? (fvars : Array FVarId) (e : Expr) : Option Expr := do
+  if !e.hasFVar then
+    return e
+  else match e with
+    | .fvar fvarId =>
+      match fvarId.name with
+      | .num p idx =>
+        if p == globalCanonPrefix then
+          if h : idx < fvars.size then
+            return mkFVar fvars[idx]
+          else
+            failure
+        else
+          return e
+      | _ => return e
+    | .app f a =>
+      return e.updateApp! (← decanonResultExpr? fvars f) (← decanonResultExpr? fvars a)
+    | .forallE _ d b _ =>
+      return e.updateForallE! (← decanonResultExpr? fvars d) (← decanonResultExpr? fvars b)
+    | .lam _ d b _ =>
+      return e.updateLambdaE! (← decanonResultExpr? fvars d) (← decanonResultExpr? fvars b)
+    | .letE _ t v b _ =>
+      return e.updateLetE! (← decanonResultExpr? fvars t) (← decanonResultExpr? fvars v) (← decanonResultExpr? fvars b)
+    | .mdata _ b =>
+      return e.updateMData! (← decanonResultExpr? fvars b)
+    | .proj _ _ b =>
+      return e.updateProj! (← decanonResultExpr? fvars b)
+    | _ => return e
+
+private structure GlobalSynthQuery where
+  key   : GlobalSynthCacheKey
+  fvars : Array FVarId
+
+private def mkGlobalSynthQuery?
+    (opts : Options) (maxResultSize : Nat) (synthPendingDepth : Nat)
+    (localInsts : LocalInstances) (cacheKeyType : Expr) (kind : PreprocessKind)
+    : MetaM (Option GlobalSynthQuery) := do
+  if cacheKeyType.hasMVar then
+    return none
+  let kindTag : UInt64 := match kind with
+    | .noMVars => 0
+    | .mvarsOutputParams => 1
+    | .mvarsNoOutputParams => 2
+  if kindTag == 2 then
+    return none
+  if (← read).customCanUnfoldPredicate?.isSome then
+    return none
+  if (← isDiagnosticsEnabled) || (← isTracingEnabledFor `Meta.synthInstance) then
+    return none
+  let mut st : GlobalCanonCtx := {}
+  let mut canonLocalInsts : Array (Nat × Name) :=
+    if localInsts.isEmpty then #[] else Array.mkEmpty localInsts.size
+  for linst in localInsts do
+    let .fvar fvarId := linst.fvar | return none
+    let some (idx, st') ← internGlobalFVar? fvarId st | return none
+    st := st'
+    canonLocalInsts := canonLocalInsts.push (idx, linst.className)
+  let some (canonQueryType, st') ← canonGlobalExpr? cacheKeyType st | return none
+  st := st'
+  let env ← getEnv
+  let maxPending := maxSynthPendingDepth.get opts
+  let canonInsts := backward.synthInstance.canonInstances.get opts
+  let cfgPacked : UInt64 :=
+    (if env.isExporting then (1 : UInt64) else 0) |||
+    (if canonInsts then (2 : UInt64) else 0) |||
+    (kindTag <<< 2) |||
+    ((min synthPendingDepth 4095).toUInt64 <<< 4) |||
+    ((min maxPending 4095).toUInt64 <<< 16) |||
+    ((min maxResultSize 0xffffffff).toUInt64 <<< 28)
+  let envState : GlobalSynthEnvState := {
+    insts     := Meta.instanceExtension.getState (asyncMode := .local) env
+    redExtra  := reducibilityExtraExt.getState (asyncMode := .local) env
+    redCore   := reducibilityCoreExt.getState (asyncMode := .local) env
+    classes   := classExtension.getState (asyncMode := .local) env
+    unifHints := getUnificationHintsState env
+  }
+  let mut h := mixHash envState.ptrHash cfgPacked
+  h := mixHash h canonQueryType.hash
+  for (idx, clsName) in canonLocalInsts do
+    h := mixHash h (mixHash idx.toUInt64 clsName.hash)
+  for ty in st.canonDeclTypes do
+    h := mixHash h ty.hash
+  let key : GlobalSynthCacheKey := {
+    keyHash         := h
+    cfgPacked
+    envState
+    canonQueryType
+    canonLocalInsts
+    canonDeclTypes  := st.canonDeclTypes
+  }
+  return some { key, fvars := st.fvars }
+
+private def lookupGlobalSynthCache? (key : GlobalSynthCacheKey) : MetaM (Option (Option Expr)) := do
+  let shardIdx := (key.keyHash >>> 58).toNat &&& (numGlobalSynthShards - 1)
+  if h : shardIdx < globalSynthCacheShards.size then
+    let shard ← globalSynthCacheShards[shardIdx].get
+    return shard.map.find? key
+  else
+    return none
+
+private def insertGlobalSynthCache (key : GlobalSynthCacheKey) (val : Option Expr) : MetaM Unit := do
+  let shardIdx := (key.keyHash >>> 58).toNat &&& (numGlobalSynthShards - 1)
+  if h : shardIdx < globalSynthCacheShards.size then
+    globalSynthCacheShards[shardIdx].modify fun shard =>
+      if shard.size >= maxGlobalSynthShardEntries then
+        { map := ({} : PersistentHashMap GlobalSynthCacheKey (Option Expr)).insert key val, size := 1 }
+      else
+        { map := shard.map.insert key val, size := shard.size + 1 }
+
+private def storeGlobalSynthCache
+    (gq : GlobalSynthQuery) (kind : PreprocessKind)
+    (abstResult? : Option AbstractMVarsResult) (result? : Option Expr) : MetaM Unit := do
+  match kind with
+  | .noMVars =>
+    match result? with
+    | none => insertGlobalSynthCache gq.key none
+    | some r =>
+      if !r.hasMVar then
+        if let some canonR := canonResultExpr? gq.fvars r then
+          insertGlobalSynthCache gq.key (some canonR)
+  | .mvarsOutputParams =>
+    match abstResult? with
+    | none => insertGlobalSynthCache gq.key none
+    | some abstResult =>
+      if abstResult.numMVars == 0 && abstResult.paramNames.isEmpty && !abstResult.expr.hasMVar then
+        if let some canonR := canonResultExpr? gq.fvars abstResult.expr then
+          insertGlobalSynthCache gq.key (some canonR)
+  | .mvarsNoOutputParams => pure ()
+
 def synthInstanceCore? (type : Expr) (maxResultSize? : Option Nat := none) : MetaM (Option Expr) := do
   let opts ← getOptions
   let maxResultSize := maxResultSize?.getD (synthInstance.maxSize.get opts)
@@ -966,7 +1282,8 @@ def synthInstanceCore? (type : Expr) (maxResultSize? : Option Nat := none) : Met
     let localInsts ← getLocalInstances
     let type ← instantiateMVars type
     let { type, cacheKeyType, kind } ← preprocess type
-    let cacheKey := { localInsts, type := cacheKeyType, synthPendingDepth := (← read).synthPendingDepth }
+    let synthPendingDepth := (← read).synthPendingDepth
+    let cacheKey := { localInsts, type := cacheKeyType, synthPendingDepth }
     match (← get).cache.synthInstance.find? cacheKey with
     | some abstResult? =>
       trace[Meta.synthInstance.cache] "cached: {type}"
@@ -974,6 +1291,25 @@ def synthInstanceCore? (type : Expr) (maxResultSize? : Option Nat := none) : Met
       trace[Meta.synthInstance] "result {result?} (cached)"
       return result?
     | none =>
+      let globalQuery? ← mkGlobalSynthQuery? opts maxResultSize synthPendingDepth localInsts cacheKeyType kind
+      if let some gq := globalQuery? then
+        if let some cachedCanonExpr? ← lookupGlobalSynthCache? gq.key then
+          match cachedCanonExpr? with
+          | none =>
+            trace[Meta.synthInstance.cache] "cached: {type}"
+            cacheResult cacheKey kind none none
+            trace[Meta.synthInstance] "result {(none : Option Expr)} (cached)"
+            return none
+          | some canonExpr =>
+            if let some expr := decanonResultExpr? gq.fvars canonExpr then
+              trace[Meta.synthInstance.cache] "cached: {type}"
+              let abstResult : AbstractMVarsResult := { expr, paramNames := #[], mvars := #[] }
+              let result? ← match kind with
+                | .noMVars => pure (some expr)
+                | _        => applyCachedAbstractResult? type (some abstResult)
+              cacheResult cacheKey kind (some abstResult) result?
+              trace[Meta.synthInstance] "result {result?} (cached)"
+              return result?
       trace[Meta.synthInstance.cache] "new: {type}"
       let abstResult? ← withNewMCtxDepth (allowLevelAssignments := true) do
         match kind with
@@ -1003,6 +1339,8 @@ def synthInstanceCore? (type : Expr) (maxResultSize? : Option Nat := none) : Met
       let result? ← applyAbstractResult? type abstResult?
       trace[Meta.synthInstance] "result {result?}"
       cacheResult cacheKey kind abstResult? result?
+      if let some gq := globalQuery? then
+        storeGlobalSynthCache gq kind abstResult? result?
       return result?
 
 def synthInstance? (type : Expr) (maxResultSize? : Option Nat := none) : MetaM (Option Expr) := do profileitM Exception "typeclass inference" (← getOptions) (decl := type.getAppFn.constName?.getD .anonymous) do
