@@ -564,6 +564,18 @@ static obj_res mark_persistent_fn(obj_arg o) {
 #endif
 #endif
 
+/* Push `o` onto the worklist of one of the object graph traversals below, unless it is a scalar.
+   The traversals are dominated by the cache miss on the header of each visited object, which they
+   read when popping it; prefetching it when it is pushed overlaps these misses. */
+static inline void push_traversal(buffer<object*> & todo, object * o) {
+    if (!lean_is_scalar(o)) {
+#if defined(__GNUC__) || defined(__clang__)
+        __builtin_prefetch(o);
+#endif
+        todo.push_back(o);
+    }
+}
+
 extern "C" LEAN_EXPORT void lean_mark_persistent(object * o) {
     buffer<object*> todo;
     todo.push_back(o);
@@ -586,7 +598,7 @@ extern "C" LEAN_EXPORT void lean_mark_persistent(object * o) {
             if (tag <= LeanMaxCtorTag) {
                 object ** it  = lean_ctor_obj_cptr(o);
                 object ** end = it + lean_ctor_num_objs(o);
-                for (; it != end; ++it) todo.push_back(*it);
+                for (; it != end; ++it) push_traversal(todo, *it);
             } else {
                 switch (tag) {
                 case LeanScalarArray:
@@ -600,29 +612,29 @@ extern "C" LEAN_EXPORT void lean_mark_persistent(object * o) {
                     break;
                 }
                 case LeanTask:
-                    todo.push_back(lean_task_get(o));
+                    push_traversal(todo, lean_task_get(o));
                     break;
                 case LeanPromise:
-                    todo.push_back((lean_object *)lean_to_promise(o)->m_result);
+                    push_traversal(todo, (lean_object *)lean_to_promise(o)->m_result);
                     break;
                 case LeanClosure: {
                     object ** it  = lean_closure_arg_cptr(o);
                     object ** end = it + lean_closure_num_fixed(o);
-                    for (; it != end; ++it) todo.push_back(*it);
+                    for (; it != end; ++it) push_traversal(todo, *it);
                     break;
                 }
                 case LeanArray: {
                     object ** it  = lean_array_cptr(o);
                     object ** end = it + lean_array_size(o);
-                    for (; it != end; ++it) todo.push_back(*it);
+                    for (; it != end; ++it) push_traversal(todo, *it);
                     break;
                 }
                 case LeanThunk:
-                    if (object * c = lean_to_thunk(o)->m_closure) todo.push_back(c);
-                    if (object * v = lean_to_thunk(o)->m_value) todo.push_back(v);
+                    if (object * c = lean_to_thunk(o)->m_closure) push_traversal(todo, c);
+                    if (object * v = lean_to_thunk(o)->m_value) push_traversal(todo, v);
                     break;
                 case LeanRef:
-                    if (object * v = lean_to_ref(o)->m_value) todo.push_back(v);
+                    if (object * v = lean_to_ref(o)->m_value) push_traversal(todo, v);
                     break;
                 default:
                     lean_unreachable();
@@ -672,7 +684,7 @@ extern "C" LEAN_EXPORT void lean_mark_mt(object * o) {
             if (tag <= LeanMaxCtorTag) {
                 object ** it  = lean_ctor_obj_cptr(o);
                 object ** end = it + lean_ctor_num_objs(o);
-                for (; it != end; ++it) todo.push_back(*it);
+                for (; it != end; ++it) push_traversal(todo, *it);
             } else {
                 switch (tag) {
                 case LeanScalarArray:
@@ -686,29 +698,29 @@ extern "C" LEAN_EXPORT void lean_mark_mt(object * o) {
                     break;
                 }
                 case LeanTask:
-                    todo.push_back(lean_task_get(o));
+                    push_traversal(todo, lean_task_get(o));
                     break;
                 case LeanPromise:
-                    todo.push_back((lean_object *)lean_to_promise(o)->m_result);
+                    push_traversal(todo, (lean_object *)lean_to_promise(o)->m_result);
                     break;
                 case LeanClosure: {
                     object ** it  = lean_closure_arg_cptr(o);
                     object ** end = it + lean_closure_num_fixed(o);
-                    for (; it != end; ++it) todo.push_back(*it);
+                    for (; it != end; ++it) push_traversal(todo, *it);
                     break;
                 }
                 case LeanArray: {
                     object ** it  = lean_array_cptr(o);
                     object ** end = it + lean_array_size(o);
-                    for (; it != end; ++it) todo.push_back(*it);
+                    for (; it != end; ++it) push_traversal(todo, *it);
                     break;
                 }
                 case LeanThunk:
-                    if (object * c = lean_to_thunk(o)->m_closure) todo.push_back(c);
-                    if (object * v = lean_to_thunk(o)->m_value) todo.push_back(v);
+                    if (object * c = lean_to_thunk(o)->m_closure) push_traversal(todo, c);
+                    if (object * v = lean_to_thunk(o)->m_value) push_traversal(todo, v);
                     break;
                 case LeanRef:
-                    if (object * v = lean_to_ref(o)->m_value) todo.push_back(v);
+                    if (object * v = lean_to_ref(o)->m_value) push_traversal(todo, v);
                     break;
                 default:
                     lean_unreachable();
