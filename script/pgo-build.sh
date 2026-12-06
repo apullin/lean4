@@ -23,8 +23,9 @@
 # `merge-fdata`, see `BOLT_BIN`). They are taken from the environment variables `CC`, `CXX`, `LLD`,
 # `LLVM_AR`, `LLVM_RANLIB` and `PROFDATA`, defaulting to the versioned binaries of `LLVM_VERSION`
 # (default 21, e.g. `clang-21`, `ld.lld-21`) if present on `PATH`, else to the unversioned ones.
-# `ARCH_CFLAGS` is added to the compiler flags of both builds (default: `-mcpu=native` on aarch64,
-# nothing elsewhere). Set `PREV_STAGE0` to the `stage0` directory of an existing build (configured
+# `ARCH_CFLAGS` is added to the compiler flags of both builds (default: `-mcpu=native+nomemtag` on
+# aarch64, nothing elsewhere; the runtime refuses to build with the MTE extension enabled, see
+# lean4#13113, which `-mcpu=native` turns on for cores implementing it, e.g. Neoverse V3). Set `PREV_STAGE0` to the `stage0` directory of an existing build (configured
 # with the same compilers) to build both stage 1 variants from it instead of building stage 0 twice.
 # Extra arguments are passed to both `cmake` invocations. As the script sets
 # `LEAN_EXTRA_LINKER_FLAGS` itself, pass any additional linker flags in the environment variable
@@ -51,7 +52,7 @@ LLVM_RANLIB=${LLVM_RANLIB:-$(llvm_tool llvm-ranlib)}
 PROFDATA=${PROFDATA:-$(llvm_tool llvm-profdata)}
 if [[ -z "${ARCH_CFLAGS+set}" ]]; then
   case "$(uname -m)" in
-    aarch64|arm64) ARCH_CFLAGS="-mcpu=native" ;;
+    aarch64|arm64) ARCH_CFLAGS="-mcpu=native+nomemtag" ;;
     *) ARCH_CFLAGS="" ;;
   esac
 fi
