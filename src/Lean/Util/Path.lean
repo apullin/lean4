@@ -113,13 +113,29 @@ def initSearchPath (leanSysroot : FilePath) (sp : SearchPath := ∅) : IO Unit :
 private def initSearchPathInternal : IO Unit := do
   initSearchPath (← getBuildDir)
 
+/--
+Search path entries in which `findOLean` found the package roots it was asked about, valid for the
+search path in the first component. Importing resolves the package root of every imported module
+(more than once per module), and each resolution would otherwise check for a directory and a file in
+every search path entry preceding the one containing the package: tens of thousands of failing `stat`
+calls when importing a large library through a long `LEAN_PATH`.
+-/
+private builtin_initialize oleanRootCacheRef : IO.Ref (SearchPath × Array (String × FilePath)) ←
+  IO.mkRef ({}, #[])
+
 /-- Find the compiled `.olean` of a module in the `LEAN_PATH` search path. -/
 partial def findOLean (mod : Name) : IO FilePath := do
   let sp ← searchPathRef.get
-  if let some fname ← sp.findWithExt "olean" mod then
-    return fname
+  let pkg := mod.getRoot.toString (escape := false)
+  let (cachedSp, roots) ← oleanRootCacheRef.get
+  let roots := if cachedSp == sp then roots else #[]
+  if let some (_, root) := roots.find? (·.1 == pkg) then
+    return modToFilePath root mod "olean"
+  if let some root ← sp.findM? (fun p => (p / pkg).isDir <||> ((p / pkg).addExtension "olean").pathExists) then
+    oleanRootCacheRef.set (sp, roots.push (pkg, root))
+    return modToFilePath root mod "olean"
   else
-    let pkg := FilePath.mk <| mod.getRoot.toString (escape := false)
+    let pkg := FilePath.mk pkg
     throw <| IO.userError s!"unknown module prefix '{pkg}'\n\n\
       No directory '{pkg}' or file '{pkg}.olean' in the search path entries:\n\
       {"\n".intercalate <| sp.map (·.toString)}"
