@@ -676,13 +676,275 @@ partial def synth : SynthM (Option AbstractMVarsResult) := do
   else
     return none
 
+private structure LazyGeneratorNode where
+  mvar           : Expr
+  mvarType       : Expr
+  key            : Expr
+  mctx           : MetavarContext
+  localInsts     : Array Instance
+  currLocalIdx   : Nat
+  globalEntries? : Option (Array InstanceEntry)
+  currGlobalIdx  : Nat
+  typeHasMVars   : Bool
+  deriving Inhabited
+
+private structure LazyState where
+  result?        : Option AbstractMVarsResult    := none
+  generatorStack : Array LazyGeneratorNode       := #[]
+  resumeStack    : Array (ConsumerNode × Answer) := #[]
+  tableEntries   : Std.HashMap Expr TableEntry   := {}
+
+private abbrev LazySynthM := ReaderT Context $ StateRefT LazyState MetaM
+
+private def fetchGlobalInstanceEntries (bodyType : Expr) : MetaM (Array InstanceEntry) := do
+  let globalInstances ← getGlobalInstancesIndex
+  let result ← globalInstances.getUnify bodyType
+  if result.isEmpty then
+    return #[]
+  let result := result.insertionSort fun e₁ e₂ => e₁.priority < e₂.priority
+  let erasedInstances ← getErasedInstances
+  let env ← getEnv
+  let isExp := env.isExporting
+  return result.filter fun e => match e.val with
+    | .const constName _ =>
+      !erasedInstances.contains constName && (!isExp || env.contains constName)
+    | _ => panic! "global instance is not a constant"
+
+private def mkLazyGeneratorNode? (key mvar : Expr) : MetaM (Option LazyGeneratorNode) := do
+  let mvarType ← inferType mvar
+  let mvarType ← instantiateMVars mvarType
+  if (← isTracingEnabledFor `Meta.synthInstance.instances) then
+    let instances ← getInstances mvarType
+    if instances.isEmpty then
+      return none
+    let mctx ← getMCtx
+    return some {
+      mvar, mvarType, key, mctx
+      localInsts     := instances
+      currLocalIdx   := instances.size
+      globalEntries? := some #[]
+      currGlobalIdx  := 0
+      typeHasMVars   := mvarType.hasMVar
+    }
+  let localInstances ← getLocalInstances
+  forallTelescopeReducing mvarType fun _ bodyType => do
+    let some className ← isClass? bodyType
+      | throwError "type class instance expected{indentExpr bodyType}"
+    let mut localInstsArr : Array Instance := #[]
+    for linst in localInstances do
+      if linst.className == className then
+        let linstType ← inferType linst.fvar
+        let synthOrder ← if !linstType.isForall && linstType.getAppFn.isConstOf className then
+          pure #[]
+        else
+          forallTelescopeReducing linstType fun xs _ => do
+            if xs.isEmpty then return #[]
+            let mut order := #[]
+            for i in *...xs.size, x in xs do
+              if (← getFVarLocalDecl x).binderInfo == .instImplicit then
+                order := order.push i
+            return order
+        localInstsArr := localInstsArr.push { val := linst.fvar, synthOrder }
+    if !localInstsArr.isEmpty then
+      let mctx ← getMCtx
+      return some {
+        mvar, mvarType, key, mctx
+        localInsts     := localInstsArr
+        currLocalIdx   := localInstsArr.size
+        globalEntries? := none
+        currGlobalIdx  := 0
+        typeHasMVars   := mvarType.hasMVar
+      }
+    else
+      let globalEntries ← fetchGlobalInstanceEntries bodyType
+      if globalEntries.isEmpty then
+        return none
+      let mctx ← getMCtx
+      return some {
+        mvar, mvarType, key, mctx
+        localInsts     := #[]
+        currLocalIdx   := 0
+        globalEntries? := some globalEntries
+        currGlobalIdx  := globalEntries.size
+        typeHasMVars   := mvarType.hasMVar
+      }
+
+private def lazyNewSubgoal (mctx : MetavarContext) (key : Expr) (mvar : Expr) (waiter : Waiter) : LazySynthM Unit :=
+  withMCtx mctx do withTraceNode' `Meta.synthInstance do
+    match (← mkLazyGeneratorNode? key mvar) with
+    | none      => pure ((), m!"no instances for {key}")
+    | some node =>
+      let entry : TableEntry := { waiters := #[waiter] }
+      modify fun s =>
+       { s with
+         generatorStack := s.generatorStack.push node
+         tableEntries   := s.tableEntries.insert key entry }
+      pure ((), m!"new goal {key}")
+
+private def lazyWakeUp (answer : Answer) : Waiter → LazySynthM Unit
+  | .root               => do
+    if answer.result.numMVars == 0 then
+      modify fun s => { s with result? := answer.result }
+    else
+      let (_, _, answerExpr) ← openAbstractMVarsResult answer.result
+      trace[Meta.synthInstance] "skip answer containing metavariables {answerExpr}"
+  | .consumerNode cNode =>
+    modify fun s => { s with resumeStack := s.resumeStack.push (cNode, answer) }
+
+private def lazyAddAnswer (cNode : ConsumerNode) : LazySynthM Unit := do
+  withMCtx cNode.mctx do
+  if cNode.size ≥ (← read).maxResultSize then
+    trace[Meta.synthInstance.answer] "{crossEmoji} {← instantiateMVars (← inferType cNode.mvar)}{Format.line}(size: {cNode.size} ≥ {(← read).maxResultSize})"
+  else
+    withTraceNode `Meta.synthInstance.answer
+      (fun _ => return m!"{← instantiateMVars (← inferType cNode.mvar)}") do
+    let answer ← mkAnswer cNode
+    let key := cNode.key
+    let some { waiters, answers } := (← get).tableEntries[key]?
+      | panic! "invalid key at synthInstance"
+    if isNewAnswer answers answer then
+      let newEntry := { waiters, answers := answers.push answer }
+      modify fun s => { s with tableEntries := s.tableEntries.insert key newEntry }
+      waiters.forM (lazyWakeUp answer)
+
+private def lazyConsume (cNode : ConsumerNode) : LazySynthM Unit := do
+  let cNode := { cNode with
+    subgoals := ← withMCtx cNode.mctx do
+      cNode.subgoals.filterM (not <$> ·.mvarId!.isAssigned)
+  }
+  match cNode.subgoals with
+  | []      => lazyAddAnswer cNode
+  | mvar::_ =>
+     let waiter := Waiter.consumerNode cNode
+     let key ← withMCtx cNode.mctx do
+       let mvarType ← inferType mvar
+       let mvarType ← instantiateMVars mvarType
+       mkTableKey mvarType
+     match (← get).tableEntries[key]? with
+     | none       =>
+       match (← removeUnusedArguments? cNode.mctx mvar) with
+       | none => lazyNewSubgoal cNode.mctx key mvar waiter
+       | some (mvarType', transformer) =>
+         let key' ← withMCtx cNode.mctx <| mkTableKey mvarType'
+         match (← get).tableEntries[key']? with
+         | none =>
+           let (mctx', mvar') ← withMCtx cNode.mctx do
+             let mvar' ← mkFreshExprMVar mvarType'
+             return (← getMCtx, mvar')
+           lazyNewSubgoal mctx' key' mvar' (Waiter.consumerNode { cNode with mctx := mctx', subgoals := mvar'::cNode.subgoals })
+         | some entry' =>
+           let answers' ← entry'.answers.mapM fun a => withMCtx cNode.mctx do
+             let trAnswr := Expr.betaRev transformer #[← instantiateMVars a.result.expr]
+             let trAnswrType ← inferType trAnswr
+             pure { a with result.expr := trAnswr, resultType := trAnswrType }
+           modify fun s =>
+             { s with
+               resumeStack  := answers'.foldl (fun s answer => s.push (cNode, answer)) s.resumeStack,
+               tableEntries := s.tableEntries.insert key' { entry' with waiters := entry'.waiters.push waiter } }
+     | some entry => modify fun s =>
+       { s with
+         resumeStack  := entry.answers.foldl (fun s answer => s.push (cNode, answer)) s.resumeStack,
+         tableEntries := s.tableEntries.insert key { entry with waiters := entry.waiters.push waiter } }
+
+@[inline] private def lazyModifyTop (f : LazyGeneratorNode → LazyGeneratorNode) : LazySynthM Unit :=
+  modify fun s => { s with generatorStack := s.generatorStack.modify (s.generatorStack.size - 1) f }
+
+private def lazyGenerate : LazySynthM Unit := do
+  let gNode := (← get).generatorStack.back!
+  let key  := gNode.key
+  let mctx := gNode.mctx
+  let mvar := gNode.mvar
+  if backward.synthInstance.canonInstances.get (← getOptions) then
+    unless gNode.typeHasMVars do
+      if let some entry := (← get).tableEntries[key]? then
+        if entry.answers.any fun answer => answer.result.numMVars == 0 then
+          modify fun s => { s with generatorStack := s.generatorStack.pop }
+          return
+  if gNode.currLocalIdx > 0 then
+    let idx  := gNode.currLocalIdx - 1
+    let inst := gNode.localInsts[idx]!
+    discard do withMCtx mctx do
+      withTraceNode `Meta.synthInstance.apply
+        (fun _ => return m!"apply {inst.val} to {← instantiateMVars (← inferType mvar)}") do
+      lazyModifyTop fun g => { g with currLocalIdx := idx }
+      if let some (mctx', subgoals) ← tryResolve mvar inst then
+        lazyConsume { key, mvar, subgoals, mctx := mctx', size := 0 }
+        return some ()
+      return none
+  else
+    let (globalEntries, gIdx) ← match gNode.globalEntries? with
+      | some ge => pure (ge, gNode.currGlobalIdx)
+      | none    =>
+        let ge ← withMCtx mctx do
+          forallTelescopeReducing gNode.mvarType fun _ bodyType =>
+            fetchGlobalInstanceEntries bodyType
+        pure (ge, ge.size)
+    if gIdx == 0 then
+      modify fun s => { s with generatorStack := s.generatorStack.pop }
+    else
+      let nextIdx := gIdx - 1
+      let entry := globalEntries[nextIdx]!
+      discard do withMCtx mctx do
+        let instVal ← match entry.val with
+          | .const _ [] => pure entry.val
+          | .const _ us => pure <| entry.val.updateConst! (← us.mapM fun _ => mkFreshLevelMVar)
+          | _ => panic! "global instance is not a constant"
+        let inst : Instance := { val := instVal, synthOrder := entry.synthOrder }
+        withTraceNode `Meta.synthInstance.apply
+          (fun _ => return m!"apply {inst.val} to {← instantiateMVars (← inferType mvar)}") do
+        lazyModifyTop fun g => { g with globalEntries? := some globalEntries, currGlobalIdx := nextIdx }
+        if let some (mctx', subgoals) ← tryResolve mvar inst then
+          lazyConsume { key, mvar, subgoals, mctx := mctx', size := 0 }
+          return some ()
+        return none
+
+private def lazyResume : LazySynthM Unit := do
+  let r := (← get).resumeStack.back!
+  modify fun s => { s with resumeStack := s.resumeStack.pop }
+  let (cNode, answer) := r
+  match cNode.subgoals with
+  | []         => panic! "resume found no remaining subgoals"
+  | mvar::rest =>
+    match (← withMCtx cNode.mctx do
+      let (_, _, val) ← openAbstractMVarsResult answer.result
+      if (← isDefEq mvar val) then return some (← getMCtx) else return none) with
+    | none      => return ()
+    | some mctx =>
+      withMCtx mctx do
+      let goal    ← inferType cNode.mvar
+      let subgoal ← inferType mvar
+      withTraceNode `Meta.synthInstance.resume
+        (fun _ => withMCtx cNode.mctx do
+          return m!"propagating {← instantiateMVars answer.resultType} to subgoal {← instantiateMVars subgoal} of {← instantiateMVars goal}") do
+      trace[Meta.synthInstance.resume] "size: {cNode.size + answer.size}"
+      lazyConsume { key := cNode.key, mvar := cNode.mvar, subgoals := rest, mctx, size := cNode.size + answer.size }
+
+private partial def lazySynth : LazySynthM (Option AbstractMVarsResult) := do
+  Core.checkInterrupted
+  Core.checkMaxHeartbeatsCore "typeclass" `synthInstance.maxHeartbeats (← read).maxHeartbeats
+  let s ← get
+  let stepped ← if !s.resumeStack.isEmpty then
+    lazyResume
+    pure true
+  else if !s.generatorStack.isEmpty then
+    lazyGenerate
+    pure true
+  else
+    pure false
+  if stepped then
+    match (← get).result? with
+    | none        => lazySynth
+    | some result => return result
+  else
+    return none
+
 def main (type : Expr) (maxResultSize : Nat) : MetaM (Option AbstractMVarsResult) :=
   withCurrHeartbeats do
      let mvar ← mkFreshExprMVar type
      let key  ← mkTableKey type
-     let action : SynthM (Option AbstractMVarsResult) := do
-       newSubgoal (← getMCtx) key mvar Waiter.root
-       synth
+     let action : LazySynthM (Option AbstractMVarsResult) := do
+       lazyNewSubgoal (← getMCtx) key mvar Waiter.root
+       lazySynth
      tryCatchRuntimeEx
        (action.run { maxResultSize := maxResultSize, maxHeartbeats := getMaxHeartbeats (← getOptions) } |>.run' {})
        fun ex =>
@@ -1275,6 +1537,104 @@ private def storeGlobalSynthCache
           insertGlobalSynthCache gq.key (some canonR)
   | .mvarsNoOutputParams => pure ()
 
+private def stuckSentinelExpr : Expr := mkFVar { name := `_synth_instance_stuck_sentinel }
+
+private partial def collectSortMVarsAndCheckFVars? (e : Expr) (acc : Array Expr) : MetaM (Option (Array Expr)) := do
+  if !e.hasExprMVar && !e.hasFVar then
+    return some acc
+  match e with
+  | .mvar mvarId =>
+    if (← mvarId.isDelayedAssigned) then
+      return none
+    let mvarDecl ← mvarId.getDecl
+    let mvarType ← if mvarDecl.type.hasMVar then instantiateMVars mvarDecl.type else pure mvarDecl.type
+    if !mvarType.isSort then
+      return none
+    if acc.any (· == e) then
+      return some acc
+    else
+      return some (acc.push e)
+  | .fvar fvarId =>
+    let some decl := (← getLCtx).find? fvarId | return none
+    if decl.hasValue then
+      return none
+    let declType ← if decl.type.hasMVar then instantiateMVars decl.type else pure decl.type
+    if declType.hasMVar then
+      return none
+    return some acc
+  | .app f a =>
+    let some acc ← collectSortMVarsAndCheckFVars? f acc | return none
+    collectSortMVarsAndCheckFVars? a acc
+  | .forallE _ d b _ | .lam _ d b _ =>
+    let some acc ← collectSortMVarsAndCheckFVars? d acc | return none
+    collectSortMVarsAndCheckFVars? b acc
+  | .letE _ t v b _ =>
+    let some acc ← collectSortMVarsAndCheckFVars? t acc | return none
+    let some acc ← collectSortMVarsAndCheckFVars? v acc | return none
+    collectSortMVarsAndCheckFVars? b acc
+  | .mdata _ b | .proj _ _ b =>
+    collectSortMVarsAndCheckFVars? b acc
+  | _ => return some acc
+
+private def canCacheStuck? (localInsts : LocalInstances) (type : Expr) : MetaM (Option (Array Expr)) := do
+  let lctx ← getLCtx
+  for linst in localInsts do
+    let .fvar fvarId := linst.fvar | return none
+    let some decl := lctx.find? fvarId | return none
+    if decl.hasValue then
+      return none
+    let declType ← if decl.type.hasMVar then instantiateMVars decl.type else pure decl.type
+    if declType.hasMVar then
+      return none
+  let some mvars ← collectSortMVarsAndCheckFVars? type #[] | return none
+  if mvars.isEmpty then
+    return none
+  return some mvars
+
+private def synthInstanceMiss
+    (opts : Options) (maxResultSize : Nat) (synthPendingDepth : Nat)
+    (localInsts : LocalInstances) (type : Expr) (cacheKeyType : Expr)
+    (kind : PreprocessKind) (cacheKey : SynthInstanceCacheKey) : MetaM (Option Expr) := do
+  let globalQuery? ← mkGlobalSynthQuery? opts maxResultSize synthPendingDepth localInsts cacheKeyType kind
+  if let some gq := globalQuery? then
+    if let some cachedCanonExpr? ← lookupGlobalSynthCache? gq.key then
+      match cachedCanonExpr? with
+      | none =>
+        trace[Meta.synthInstance.cache] "cached: {type}"
+        cacheResult cacheKey kind none none
+        trace[Meta.synthInstance] "result {(none : Option Expr)} (cached)"
+        return none
+      | some canonExpr =>
+        if let some expr := decanonResultExpr? gq.fvars canonExpr then
+          trace[Meta.synthInstance.cache] "cached: {type}"
+          let abstResult : AbstractMVarsResult := { expr, paramNames := #[], mvars := #[] }
+          let result? ← match kind with
+            | .noMVars => pure (some expr)
+            | _        => applyCachedAbstractResult? type (some abstResult)
+          cacheResult cacheKey kind (some abstResult) result?
+          trace[Meta.synthInstance] "result {result?} (cached)"
+          return result?
+  trace[Meta.synthInstance.cache] "new: {type}"
+  let abstResult? ← catchInternalId isDefEqStuckExceptionId
+    (withNewMCtxDepth (allowLevelAssignments := true) do
+      match kind with
+      | .noMVars =>
+        SynthInstance.main (← preprocessOutParam type) maxResultSize
+      | .mvarsNoOutputParams => SynthInstance.main type maxResultSize
+      | .mvarsOutputParams => SynthInstance.main (← preprocessOutParam type) maxResultSize)
+    (fun ex => do
+      if kind matches .mvarsNoOutputParams then
+        if !(← isDiagnosticsEnabled) && !(← isTracingEnabledFor `Meta.synthInstance) && (← read).customCanUnfoldPredicate?.isNone then
+          if let some mvars ← canCacheStuck? localInsts type then
+            modify fun s => { s with cache.synthInstance := s.cache.synthInstance.insert cacheKey (some { expr := stuckSentinelExpr, paramNames := #[], mvars }) }
+      throw ex)
+  let result? ← applyAbstractResult? type abstResult?
+  trace[Meta.synthInstance] "result {result?}"
+  cacheResult cacheKey kind abstResult? result?
+  if let some gq := globalQuery? then
+    storeGlobalSynthCache gq kind abstResult? result?
+  return result?
+
 def synthInstanceCore? (type : Expr) (maxResultSize? : Option Nat := none) : MetaM (Option Expr) := do
   let opts ← getOptions
   let maxResultSize := maxResultSize?.getD (synthInstance.maxSize.get opts)
@@ -1290,62 +1650,23 @@ def synthInstanceCore? (type : Expr) (maxResultSize? : Option Nat := none) : Met
     let cacheKey := { localInsts, type := cacheKeyType, synthPendingDepth }
     match (← get).cache.synthInstance.find? cacheKey with
     | some abstResult? =>
-      trace[Meta.synthInstance.cache] "cached: {type}"
-      let result? ← applyCachedAbstractResult? type abstResult?
-      trace[Meta.synthInstance] "result {result?} (cached)"
-      return result?
+      if let some abstResult := abstResult? then
+        if Expr.equal abstResult.expr stuckSentinelExpr then
+          if (← abstResult.mvars.allM fun mv => return !(← mv.mvarId!.isDelayedAssigned)) then
+            Meta.throwIsDefEqStuck
+          else
+            synthInstanceMiss opts maxResultSize synthPendingDepth localInsts type cacheKeyType kind cacheKey
+        else
+          trace[Meta.synthInstance.cache] "cached: {type}"
+          let result? ← applyCachedAbstractResult? type abstResult?
+          trace[Meta.synthInstance] "result {result?} (cached)"
+          return result?
+      else
+        trace[Meta.synthInstance.cache] "cached: {type}"
+        trace[Meta.synthInstance] "result {(none : Option Expr)} (cached)"
+        return none
     | none =>
-      let globalQuery? ← mkGlobalSynthQuery? opts maxResultSize synthPendingDepth localInsts cacheKeyType kind
-      if let some gq := globalQuery? then
-        if let some cachedCanonExpr? ← lookupGlobalSynthCache? gq.key then
-          match cachedCanonExpr? with
-          | none =>
-            trace[Meta.synthInstance.cache] "cached: {type}"
-            cacheResult cacheKey kind none none
-            trace[Meta.synthInstance] "result {(none : Option Expr)} (cached)"
-            return none
-          | some canonExpr =>
-            if let some expr := decanonResultExpr? gq.fvars canonExpr then
-              trace[Meta.synthInstance.cache] "cached: {type}"
-              let abstResult : AbstractMVarsResult := { expr, paramNames := #[], mvars := #[] }
-              let result? ← match kind with
-                | .noMVars => pure (some expr)
-                | _        => applyCachedAbstractResult? type (some abstResult)
-              cacheResult cacheKey kind (some abstResult) result?
-              trace[Meta.synthInstance] "result {result?} (cached)"
-              return result?
-      trace[Meta.synthInstance.cache] "new: {type}"
-      let abstResult? ← withNewMCtxDepth (allowLevelAssignments := true) do
-        match kind with
-        | .noMVars =>
-          /-
-          **Note**: The expensive `preprocessOutParam` step is morally **not** needed here because
-          the output params should be uniquely determined by the input params. During type class
-          resolution, definitional equality only unfolds `[reducible]` and `[instance_reducible]`
-          declarations. This is a contract with our users to ensure performance is reasonable.
-          However, the same `OrderDual` declaration that creates problems for `assignOutParams`
-          also prevents us from using this optimization. As an example, suppose we are trying to
-          synthesize
-          ```
-          FunLike F (OrderDual α) (OrderDual β)
-          ```
-          where the last two arguments of `FunLike` are output parameters. This term has no
-          metavariables, and it seems natural to skip `preprocessOutParam`, which would replace
-          the last two arguments with metavariables. However, if we don't replace them,
-          TC resolution fails because it cannot unfold `OrderDual` since it is semireducible.
-
-          **Note**: We should remove `preprocessOutParam` from the following line as soon as
-          Mathlib refactors `OrderDual`.
-          -/
-          SynthInstance.main (← preprocessOutParam type) maxResultSize
-        | .mvarsNoOutputParams => SynthInstance.main type maxResultSize
-        | .mvarsOutputParams => SynthInstance.main (← preprocessOutParam type) maxResultSize
-      let result? ← applyAbstractResult? type abstResult?
-      trace[Meta.synthInstance] "result {result?}"
-      cacheResult cacheKey kind abstResult? result?
-      if let some gq := globalQuery? then
-        storeGlobalSynthCache gq kind abstResult? result?
-      return result?
+      synthInstanceMiss opts maxResultSize synthPendingDepth localInsts type cacheKeyType kind cacheKey
 
 def synthInstance? (type : Expr) (maxResultSize? : Option Nat := none) : MetaM (Option Expr) := do profileitM Exception "typeclass inference" (← getOptions) (decl := type.getAppFn.constName?.getD .anonymous) do
   synthInstanceCore? type maxResultSize?
