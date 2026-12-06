@@ -377,6 +377,36 @@ struct native_symbol_cache_entry {
 name_hash_map<native_symbol_cache_entry> * g_native_symbol_cache;
 std::shared_mutex * g_native_symbol_cache_mutex;
 
+struct symbol_cache_entry {
+    // looking up IR from .oleans is slow enough to warrant its own cache; but as local IR can
+    // be backtracked, this cache needs to be local as well.
+    decl m_decl;
+    native_symbol_cache_entry m_native;
+};
+
+extern "C" object * lean_ir_interp_imported_decls_key(object * env);
+extern "C" uint8 lean_ir_is_imported_decl(object * env, object * n);
+
+/* Symbol lookups of imported declarations, shared between the interpreter instances of a thread.
+
+   Every entry into the interpreter from compiled code (e.g. each application of an interpreted
+   tactic) creates a new `interpreter`, whose caches thus start out empty: elaborating a single
+   Mathlib file creates tens of thousands of instances that repeat hundreds of thousands of IR
+   lookups. For declarations of imported modules, these lookups only depend on the imported modules
+   and on whether the environment is exporting (see `lean_ir_interp_imported_decls_key`), as well as
+   on `m_prefer_native`, so they can be shared by all instances agreeing on these. */
+struct imported_symbol_cache {
+    object * m_modules       = nullptr; // owned `EnvironmentHeader.moduleData` the entries are valid for
+    bool     m_prefer_native = false;
+    name_hash_map<symbol_cache_entry> m_entries;
+    ~imported_symbol_cache() { if (m_modules) lean_dec(m_modules); }
+};
+/* One cache per value of `Environment.isExporting`, which changes frequently in modules. */
+struct imported_symbol_caches {
+    imported_symbol_cache m_caches[2];
+};
+MK_THREAD_LOCAL_GET_DEF(imported_symbol_caches, get_thread_imported_symbol_caches);
+
 class interpreter {
     // stack of IR variable slots
     std::vector<value> m_arg_stack;
@@ -401,14 +431,27 @@ class interpreter {
     };
     // caches values of nullary functions ("constants")
     name_hash_map<constant_cache_entry> m_constant_cache;
-    struct symbol_cache_entry {
-        // looking up IR from .oleans is slow enough to warrant its own cache; but as local IR can
-        // be backtracked, this cache needs to be local as well.
-        decl m_decl;
-        native_symbol_cache_entry m_native;
-    };
-    // caches symbol lookup successes _and_ failures
+    // caches symbol lookup successes _and_ failures, for declarations not in `m_imported_symbol_cache`
     name_hash_map<symbol_cache_entry> m_symbol_cache;
+    // key of the thread's `imported_symbol_cache` for this instance (`m_imported_modules` is owned)
+    object * m_imported_modules;
+    bool     m_imported_exporting;
+
+    /** \brief Return the thread's cache of imported symbol lookups if it is valid for this instance. */
+    imported_symbol_cache * get_imported_symbol_cache() {
+        imported_symbol_cache & c = get_thread_imported_symbol_caches().m_caches[m_imported_exporting];
+        if (c.m_modules == m_imported_modules && c.m_prefer_native == m_prefer_native)
+            return &c;
+        return nullptr;
+    }
+
+    void cache_symbol(name const & fn, symbol_cache_entry const & e) {
+        imported_symbol_cache * c = get_imported_symbol_cache();
+        if (c && lean_ir_is_imported_decl(m_env.to_obj_arg(), fn.to_obj_arg()))
+            c->m_entries.insert({ fn, e });
+        else
+            m_symbol_cache.insert({ fn, e });
+    }
 
     /** \brief Get current stack frame */
     inline frame & get_frame() {
@@ -825,6 +868,12 @@ private:
 
     /** \brief Return cached lookup result for given unmangled function name in the current binary. */
     symbol_cache_entry lookup_symbol(name const & fn) {
+        if (imported_symbol_cache * c = get_imported_symbol_cache()) {
+            auto ie = c->m_entries.find(fn);
+            if (ie != c->m_entries.end()) {
+                return ie->second;
+            }
+        }
         auto e = m_symbol_cache.find(fn);
         if (e != m_symbol_cache.end()) {
             return e->second;
@@ -832,16 +881,20 @@ private:
         std::shared_lock<std::shared_mutex> lock(*g_native_symbol_cache_mutex);
         auto ne = g_native_symbol_cache->find(fn);
         if (ne != g_native_symbol_cache->end()) {
-            symbol_cache_entry e_new { get_decl(fn), ne->second };
-            m_symbol_cache.insert({ fn, e_new });
+            native_symbol_cache_entry native = ne->second;
+            lock.unlock();
+            symbol_cache_entry e_new { get_decl(fn), native };
+            cache_symbol(fn, e_new);
             return e_new;
         }
         lock.unlock();
         std::unique_lock<std::shared_mutex> unique_lock(*g_native_symbol_cache_mutex);
         ne = g_native_symbol_cache->find(fn);
         if (ne != g_native_symbol_cache->end()) {
-            symbol_cache_entry e_new { get_decl(fn), ne->second };
-            m_symbol_cache.insert({ fn, e_new });
+            native_symbol_cache_entry native = ne->second;
+            unique_lock.unlock();
+            symbol_cache_entry e_new { get_decl(fn), native };
+            cache_symbol(fn, e_new);
             return e_new;
         }
         symbol_cache_entry e_new { get_decl(fn), {nullptr, false} };
@@ -864,7 +917,8 @@ private:
             }
         }
         g_native_symbol_cache->insert({ fn, e_new.m_native });
-        m_symbol_cache.insert({ fn, e_new });
+        unique_lock.unlock();
+        cache_symbol(fn, e_new);
         return e_new;
     }
 
@@ -1048,11 +1102,27 @@ private:
 public:
     explicit interpreter(elab_environment const & env, options const & opts) : m_env(env), m_opts(opts) {
         m_prefer_native = opts.get_bool(*g_interpreter_prefer_native, LEAN_DEFAULT_INTERPRETER_PREFER_NATIVE);
+        object * key = lean_ir_interp_imported_decls_key(env.to_obj_arg());
+        m_imported_modules = lean_ctor_get(key, 0);
+        lean_inc(m_imported_modules);
+        m_imported_exporting = lean_unbox(lean_ctor_get(key, 1)) != 0;
+        lean_dec(key);
+        imported_symbol_cache & c = get_thread_imported_symbol_caches().m_caches[m_imported_exporting];
+        if (c.m_modules != m_imported_modules || c.m_prefer_native != m_prefer_native) {
+            // Holding a reference to `m_modules` also ensures that its address is not reused for other
+            // module data while the entries are in the cache.
+            c.m_entries.clear();
+            if (c.m_modules) lean_dec(c.m_modules);
+            lean_inc(m_imported_modules);
+            c.m_modules       = m_imported_modules;
+            c.m_prefer_native = m_prefer_native;
+        }
     }
 
     interpreter(interpreter const &) = delete;
 
     ~interpreter() {
+        lean_dec(m_imported_modules);
         for (auto& it: m_constant_cache) {
             auto e = it.second;
             if (!e.m_is_scalar) {
