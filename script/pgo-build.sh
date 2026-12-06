@@ -7,7 +7,10 @@
 # 2. runs `<training-command>` (with `bash -c`) with `LEAN_PGO_BIN` set to the instrumented
 #    `bin/lean`, collecting profiles in `<build-root>/pgo-profiles`,
 # 3. merges the profiles into `<build-root>/lean.profdata`,
-# 4. configures and builds the optimized stage 1 in `<build-root>/pgo-use`.
+# 4. configures and builds the optimized stage 1 in `<build-root>/pgo-use`,
+# 5. with `BOLT=1`: instruments `libleanshared.so` of the optimized stage 1 with `llvm-bolt`, runs the
+#    training command again, and replaces the library with the result of `llvm-bolt` (the original is
+#    kept as `libleanshared.so.prebolt`).
 #
 # The training command should elaborate a representative workload using `$LEAN_PGO_BIN` (e.g.
 # `lake env $LEAN_PGO_BIN ...` on a set of files of a downstream project); it is run with the
@@ -17,13 +20,14 @@
 #
 # Requirements: a clang-based build (`clang`/`clang++`, see `CMAKE_C_COMPILER`/`CMAKE_CXX_COMPILER`),
 # `lld`, and the `llvm-profdata` of the same LLVM version (`PROFDATA`, default: next to `clang` on
-# `PATH`). Extra arguments are passed to both `cmake` invocations. As the script sets
+# `PATH`; with `BOLT=1` also `llvm-bolt` and `merge-fdata`, see `BOLT_BIN`). Extra arguments are
+# passed to both `cmake` invocations. As the script sets
 # `LEAN_EXTRA_LINKER_FLAGS` itself, pass any additional linker flags in the environment variable
 # `EXTRA_LINKER_FLAGS` instead of as a `cmake` argument.
 set -euo pipefail
 
 if [[ $# -lt 2 ]]; then
-  sed -n '2,23p' "$0"
+  sed -n '2,27p' "$0"
   exit 1
 fi
 
@@ -32,6 +36,8 @@ TRAIN=$2
 shift 2
 SRC=$(cd "$(dirname "$0")/.." && pwd)
 PROFDATA=${PROFDATA:-$(dirname "$(command -v clang)")/llvm-profdata}
+BOLT=${BOLT:-0}
+BOLT_BIN=${BOLT_BIN:-$(dirname "$(command -v clang)")}
 EXTRA_LINKER_FLAGS=${EXTRA_LINKER_FLAGS:-}
 JOBS=${JOBS:-$(nproc)}
 LTO_JOBS=${LTO_JOBS:-$JOBS}
@@ -69,9 +75,34 @@ echo "== [3/4] merging profiles into $PROF"
 "$PROFDATA" merge -o "$PROF" "$RAW"/*.profraw
 
 echo "== [4/4] optimized build in $ROOT/pgo-use"
-configure "$ROOT/pgo-use" \
-  "-fprofile-use=$PROF $PGO_WARN -flto=thin" \
-  "-flto=thin -Wl,--lto-O3 -Wl,--thinlto-jobs=$LTO_JOBS" \
-  "$@"
+LTO_LDFLAGS="-flto=thin -Wl,--lto-O3 -Wl,--thinlto-jobs=$LTO_JOBS"
+# BOLT needs the relocations in the output to rearrange functions
+[[ "$BOLT" == 1 ]] && LTO_LDFLAGS="$LTO_LDFLAGS -Wl,--emit-relocs"
+configure "$ROOT/pgo-use" "-fprofile-use=$PROF $PGO_WARN -flto=thin" "$LTO_LDFLAGS" "$@"
 make -C "$ROOT/pgo-use" -j"$JOBS"
+
+if [[ "$BOLT" == 1 ]]; then
+  echo "== [5/5] BOLT"
+  LIB=$ROOT/pgo-use/stage1/lib/lean/libleanshared.so
+  FDATA=$ROOT/bolt-profiles
+  rm -rf "$FDATA"
+  mkdir -p "$FDATA"
+  [[ -f "$LIB.prebolt" ]] || cp "$LIB" "$LIB.prebolt"
+  "$BOLT_BIN/llvm-bolt" "$LIB.prebolt" -o "$LIB.inst" -instrument \
+    -instrumentation-file="$FDATA/prof" -instrumentation-file-append-pid
+  # train with the instrumented library in place, restoring the original afterwards
+  trap 'cp "$LIB.prebolt" "$LIB"' EXIT
+  cp "$LIB.inst" "$LIB"
+  LEAN_PGO_BIN=$ROOT/pgo-use/stage1/bin/lean \
+  LEAN_PGO_LIBDIR=$ROOT/pgo-use/stage1/lib/lean \
+    bash -c "$TRAIN"
+  cp "$LIB.prebolt" "$LIB"
+  trap - EXIT
+  "$BOLT_BIN/merge-fdata" "$FDATA"/prof.*.fdata > "$ROOT/bolt.fdata"
+  "$BOLT_BIN/llvm-bolt" "$LIB.prebolt" -o "$LIB.bolt" -data="$ROOT/bolt.fdata" \
+    -reorder-blocks=ext-tsp -reorder-functions=cdsort -split-functions -split-all-cold -split-eh \
+    -icf=safe -use-gnu-stack
+  mv "$LIB.bolt" "$LIB"
+  rm -f "$LIB.inst"
+fi
 echo "== optimized toolchain: $ROOT/pgo-use/stage1"
