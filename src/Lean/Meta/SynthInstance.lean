@@ -1289,6 +1289,11 @@ private partial def exprArrayEqual (as bs : Array Expr) : Bool :=
 private structure GlobalSynthCacheKey where
   keyHash         : UInt64
   cfgPacked       : UInt64
+  /-- `Meta.Context.configKey` inside `synthInstanceCore?`: fields of `Meta.Config` such as `etaStruct`
+  or `proofIrrelevance` that type class resolution does not override can change its result. -/
+  configKey       : UInt64
+  /-- See `synthRelevantOptions`. -/
+  optsKey         : Array (Name × DataValue)
   envState        : GlobalSynthEnvState
   canonQueryType  : Expr
   canonLocalInsts : Array (Nat × Name)
@@ -1301,13 +1306,24 @@ private instance : BEq GlobalSynthCacheKey where
   beq a b :=
     a.keyHash == b.keyHash &&
     a.cfgPacked == b.cfgPacked &&
+    a.configKey == b.configKey &&
+    a.optsKey == b.optsKey &&
     GlobalSynthEnvState.ptrEq a.envState b.envState &&
     Expr.equal a.canonQueryType b.canonQueryType &&
     a.canonLocalInsts == b.canonLocalInsts &&
     exprArrayEqual a.canonDeclTypes b.canonDeclTypes
 
+/--
+A cached result (`none` is a cached failure) together with the number of heartbeats that computing it
+consumed (the search in `SynthInstance.main` and `applyAbstractResult?`). A hit charges these heartbeats
+again, so that `maxHeartbeats` and `synthInstance.maxHeartbeats` behave as without the cache.
+-/
+private structure GlobalSynthEntry where
+  result?          : Option Expr
+  searchHeartbeats : Nat
+
 private structure GlobalSynthShard where
-  map  : PersistentHashMap GlobalSynthCacheKey (Option Expr) := {}
+  map  : PersistentHashMap GlobalSynthCacheKey GlobalSynthEntry := {}
   size : Nat := 0
 
 private builtin_initialize globalSynthCacheShards : Array (IO.Ref GlobalSynthShard) ← do
@@ -1437,6 +1453,52 @@ private structure GlobalSynthQuery where
   key   : GlobalSynthCacheKey
   fvars : Array FVarId
 
+/--
+Options that cannot change the result of a type class query. The heartbeat limits are handled by
+`canReplayHeartbeats` instead. All other options are part of the global cache key, so that a result is
+never reused in a command that runs with different options (e.g. `set_option ... in`), which the
+per-command cache never had to handle.
+-/
+private def isSynthIrrelevantOption (n : Name) : Bool :=
+  n == `maxHeartbeats || n == `synthInstance.maxHeartbeats ||
+  (`pp).isPrefixOf n || (`linter).isPrefixOf n || (`trace).isPrefixOf n || (`profiler).isPrefixOf n
+
+private def synthRelevantOptions (opts : Options) : Array (Name × DataValue) := Id.run do
+  let mut r := #[]
+  for (n, v) in opts do
+    unless isSynthIrrelevantOption n do
+      r := r.push (n, v)
+  return r
+
+private def dataValueHash : DataValue → UInt64
+  | .ofString v => hash v
+  | .ofBool v   => hash v
+  | .ofName v   => hash v
+  | .ofNat v    => hash v
+  | .ofInt v    => hash v
+  | .ofSyntax _ => 11
+
+/--
+Runs `x` without charging the heartbeats it allocates to the current thread. The global cache's own
+bookkeeping (keys, lookups, insertions, decanonicalization) must not change the heartbeat count
+compared to Lean without the cache.
+-/
+@[inline] private def withoutHeartbeats (x : MetaM α) : MetaM α := do
+  let hb ← IO.getNumHeartbeats
+  try x finally IO.setNumHeartbeats hb
+
+/--
+Whether a cached search that consumed `searchHeartbeats` heartbeats may be replayed in the current
+context. `SynthInstance.main` runs inside `withCurrHeartbeats`, so both `synthInstance.maxHeartbeats` and
+the command's `maxHeartbeats` bound the heartbeats of the search alone. If the recorded cost exceeds a
+current limit, the search would throw, so the entry is not used: the search is re-run and fails exactly
+as it does without the cache.
+-/
+private def canReplayHeartbeats (opts : Options) (searchHeartbeats : Nat) : MetaM Bool := do
+  let tcMax := SynthInstance.getMaxHeartbeats opts
+  let coreMax := (← readThe Core.Context).maxHeartbeats
+  return (tcMax == 0 || searchHeartbeats ≤ tcMax) && (coreMax == 0 || searchHeartbeats ≤ coreMax)
+
 private def mkGlobalSynthQuery?
     (opts : Options) (maxResultSize : Nat) (synthPendingDepth : Nat)
     (localInsts : LocalInstances) (cacheKeyType : Expr) (kind : PreprocessKind)
@@ -1480,7 +1542,12 @@ private def mkGlobalSynthQuery?
     classes   := classExtension.getState (asyncMode := .local) env
     unifHints := getUnificationHintsState env
   }
+  let configKey := (← read).configKey
+  let optsKey := synthRelevantOptions opts
   let mut h := mixHash envState.ptrHash cfgPacked
+  h := mixHash h configKey
+  for (n, v) in optsKey do
+    h := mixHash h (mixHash n.hash (dataValueHash v))
   h := mixHash h canonQueryType.hash
   for (idx, clsName) in canonLocalInsts do
     h := mixHash h (mixHash idx.toUInt64 clsName.hash)
@@ -1489,6 +1556,8 @@ private def mkGlobalSynthQuery?
   let key : GlobalSynthCacheKey := {
     keyHash         := h
     cfgPacked
+    configKey
+    optsKey
     envState
     canonQueryType
     canonLocalInsts
@@ -1496,7 +1565,7 @@ private def mkGlobalSynthQuery?
   }
   return some { key, fvars := st.fvars }
 
-private def lookupGlobalSynthCache? (key : GlobalSynthCacheKey) : MetaM (Option (Option Expr)) := do
+private def lookupGlobalSynthCache? (key : GlobalSynthCacheKey) : MetaM (Option GlobalSynthEntry) := do
   let shardIdx := (key.keyHash >>> 58).toNat &&& (numGlobalSynthShards - 1)
   if h : shardIdx < globalSynthCacheShards.size then
     let shard ← globalSynthCacheShards[shardIdx].get
@@ -1504,36 +1573,49 @@ private def lookupGlobalSynthCache? (key : GlobalSynthCacheKey) : MetaM (Option 
   else
     return none
 
-private def insertGlobalSynthCache (key : GlobalSynthCacheKey) (val : Option Expr) : MetaM Unit := do
+private def insertGlobalSynthCache (key : GlobalSynthCacheKey) (val : GlobalSynthEntry) : MetaM Unit := do
   let shardIdx := (key.keyHash >>> 58).toNat &&& (numGlobalSynthShards - 1)
   if h : shardIdx < globalSynthCacheShards.size then
     globalSynthCacheShards[shardIdx].modify fun shard =>
       if shard.size >= maxGlobalSynthShardEntries then
-        { map := ({} : PersistentHashMap GlobalSynthCacheKey (Option Expr)).insert key val, size := 1 }
+        { map := ({} : PersistentHashMap GlobalSynthCacheKey GlobalSynthEntry).insert key val, size := 1 }
       else
         { map := shard.map.insert key val, size := shard.size + 1 }
 
 private def storeGlobalSynthCache
     (gq : GlobalSynthQuery) (kind : PreprocessKind)
-    (abstResult? : Option AbstractMVarsResult) (result? : Option Expr) : MetaM Unit := do
+    (abstResult? : Option AbstractMVarsResult) (result? : Option Expr) (searchHeartbeats : Nat) : MetaM Unit := do
+  let insert (r? : Option Expr) := insertGlobalSynthCache gq.key { result? := r?, searchHeartbeats }
   match kind with
   | .noMVars =>
     match result? with
-    | none => insertGlobalSynthCache gq.key none
+    | none => insert none
     | some r =>
       if !r.hasMVar then
         if let some canonR := canonResultExpr? gq.fvars r then
-          insertGlobalSynthCache gq.key (some canonR)
+          insert (some canonR)
   | .mvarsOutputParams =>
     match abstResult? with
-    | none => insertGlobalSynthCache gq.key none
+    | none => insert none
     | some abstResult =>
       if abstResult.numMVars == 0 && abstResult.paramNames.isEmpty && !abstResult.expr.hasMVar then
         if let some canonR := canonResultExpr? gq.fvars abstResult.expr then
-          insertGlobalSynthCache gq.key (some canonR)
+          insert (some canonR)
   | .mvarsNoOutputParams => pure ()
 
-private def stuckSentinelExpr : Expr := mkFVar { name := `_synth_instance_stuck_sentinel }
+private def stuckSentinelFVar : Expr := mkFVar { name := `_synth_instance_stuck_sentinel }
+
+/--
+Per-command cache value recording that a query threw `isDefEqStuck` after its search had consumed
+`heartbeats` heartbeats, which are charged again when the cached outcome is reused.
+-/
+private def mkStuckSentinel (heartbeats : Nat) : Expr :=
+  mkApp stuckSentinelFVar (mkRawNatLit heartbeats)
+
+private def stuckSentinelHeartbeats? (e : Expr) : Option Nat :=
+  match e with
+  | .app f (.lit (.natVal n)) => if Expr.equal f stuckSentinelFVar then some n else none
+  | _ => none
 
 private partial def collectSortMVarsAndCheckFVars? (e : Expr) (acc : Array Expr) : MetaM (Option (Array Expr)) := do
   if !e.hasExprMVar && !e.hasFVar then
@@ -1591,26 +1673,33 @@ private def synthInstanceMiss
     (opts : Options) (maxResultSize : Nat) (synthPendingDepth : Nat)
     (localInsts : LocalInstances) (type : Expr) (cacheKeyType : Expr)
     (kind : PreprocessKind) (cacheKey : SynthInstanceCacheKey) : MetaM (Option Expr) := do
-  let globalQuery? ← mkGlobalSynthQuery? opts maxResultSize synthPendingDepth localInsts cacheKeyType kind
+  let globalQuery? ← withoutHeartbeats <|
+    mkGlobalSynthQuery? opts maxResultSize synthPendingDepth localInsts cacheKeyType kind
   if let some gq := globalQuery? then
-    if let some cachedCanonExpr? ← lookupGlobalSynthCache? gq.key then
-      match cachedCanonExpr? with
-      | none =>
-        trace[Meta.synthInstance.cache] "cached: {type}"
-        cacheResult cacheKey kind none none
-        trace[Meta.synthInstance] "result {(none : Option Expr)} (cached)"
-        return none
-      | some canonExpr =>
-        if let some expr := decanonResultExpr? gq.fvars canonExpr then
+    if let some entry ← withoutHeartbeats <| lookupGlobalSynthCache? gq.key then
+      if (← canReplayHeartbeats opts entry.searchHeartbeats) then
+        match entry.result? with
+        | none =>
           trace[Meta.synthInstance.cache] "cached: {type}"
-          let abstResult : AbstractMVarsResult := { expr, paramNames := #[], mvars := #[] }
-          let result? ← match kind with
-            | .noMVars => pure (some expr)
-            | _        => applyCachedAbstractResult? type (some abstResult)
-          cacheResult cacheKey kind (some abstResult) result?
-          trace[Meta.synthInstance] "result {result?} (cached)"
-          return result?
+          IO.addHeartbeats entry.searchHeartbeats
+          cacheResult cacheKey kind none none
+          trace[Meta.synthInstance] "result {(none : Option Expr)} (cached)"
+          return none
+        | some canonExpr =>
+          if let some expr ← withoutHeartbeats <| pure (decanonResultExpr? gq.fvars canonExpr) then
+            trace[Meta.synthInstance.cache] "cached: {type}"
+            -- Charge the heartbeats of the skipped search before the work that follows it, as
+            -- the search would have; the cheaper replacement of `applyAbstractResult?` is not charged.
+            IO.addHeartbeats entry.searchHeartbeats
+            let abstResult : AbstractMVarsResult := { expr, paramNames := #[], mvars := #[] }
+            let result? ← match kind with
+              | .noMVars => pure (some expr)
+              | _        => withoutHeartbeats <| applyCachedAbstractResult? type (some abstResult)
+            cacheResult cacheKey kind (some abstResult) result?
+            trace[Meta.synthInstance] "result {result?} (cached)"
+            return result?
   trace[Meta.synthInstance.cache] "new: {type}"
+  let hbStart ← IO.getNumHeartbeats
   let abstResult? ← catchInternalId isDefEqStuckExceptionId
     (withNewMCtxDepth (allowLevelAssignments := true) do
       match kind with
@@ -1619,16 +1708,19 @@ private def synthInstanceMiss
       | .mvarsNoOutputParams => SynthInstance.main type maxResultSize
       | .mvarsOutputParams => SynthInstance.main (← preprocessOutParam type) maxResultSize)
     (fun ex => do
-      if kind matches .mvarsNoOutputParams then
-        if !(← isDiagnosticsEnabled) && !(← isTracingEnabledFor `Meta.synthInstance) && (← read).customCanUnfoldPredicate?.isNone then
-          if let some mvars ← canCacheStuck? localInsts type then
-            modify fun s => { s with cache.synthInstance := s.cache.synthInstance.insert cacheKey (some { expr := stuckSentinelExpr, paramNames := #[], mvars }) }
+      let searchHeartbeats := (← IO.getNumHeartbeats) - hbStart
+      withoutHeartbeats do
+        if kind matches .mvarsNoOutputParams then
+          if !(← isDiagnosticsEnabled) && !(← isTracingEnabledFor `Meta.synthInstance) && (← read).customCanUnfoldPredicate?.isNone then
+            if let some mvars ← canCacheStuck? localInsts type then
+              modify fun s => { s with cache.synthInstance := s.cache.synthInstance.insert cacheKey (some { expr := mkStuckSentinel searchHeartbeats, paramNames := #[], mvars }) }
       throw ex)
   let result? ← applyAbstractResult? type abstResult?
+  let searchHeartbeats := (← IO.getNumHeartbeats) - hbStart
   trace[Meta.synthInstance] "result {result?}"
   cacheResult cacheKey kind abstResult? result?
   if let some gq := globalQuery? then
-    storeGlobalSynthCache gq kind abstResult? result?
+    withoutHeartbeats <| storeGlobalSynthCache gq kind abstResult? result? searchHeartbeats
   return result?
 
 def synthInstanceCore? (type : Expr) (maxResultSize? : Option Nat := none) : MetaM (Option Expr) := do
@@ -1647,8 +1739,11 @@ def synthInstanceCore? (type : Expr) (maxResultSize? : Option Nat := none) : Met
     match (← get).cache.synthInstance.find? cacheKey with
     | some abstResult? =>
       if let some abstResult := abstResult? then
-        if Expr.equal abstResult.expr stuckSentinelExpr then
-          if (← abstResult.mvars.allM fun mv => return !(← mv.mvarId!.isDelayedAssigned)) then
+        if let some stuckHeartbeats := stuckSentinelHeartbeats? abstResult.expr then
+          let noneDelayed ← withoutHeartbeats <|
+            abstResult.mvars.allM fun mv => return !(← mv.mvarId!.isDelayedAssigned)
+          if noneDelayed && (← canReplayHeartbeats opts stuckHeartbeats) then
+            IO.addHeartbeats stuckHeartbeats
             Meta.throwIsDefEqStuck
           else
             synthInstanceMiss opts maxResultSize synthPendingDepth localInsts type cacheKeyType kind cacheKey
