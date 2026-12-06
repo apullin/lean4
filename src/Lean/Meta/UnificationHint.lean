@@ -142,6 +142,11 @@ where
             | _                => return false
         return true
 
+set_option compiler.ignoreBorrowAnnotation true in
+@[export lean_get_unification_hints_state]
+private def getUnificationHintsStateImpl (env : Environment) : NonScalar :=
+  unsafe unsafeCast (β := NonScalar) (unificationHintExtension.getState (asyncMode := .local) env)
+
 builtin_initialize
   registerTraceClass `Meta.isDefEq.hint
 
