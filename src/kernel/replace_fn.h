@@ -29,22 +29,23 @@ class replace_cache {
         size_t        m_offset;
         lean_object * m_value;  // owned
     };
-    static constexpr size_t inline_capacity = 32;
-    entry * m_entries = nullptr;  // `nullptr` until the first insertion
-    size_t  m_mask    = 0;
-    size_t  m_size    = 0;
-    entry   m_inline[inline_capacity];
+    static constexpr unsigned inline_log2_capacity = 5;
+    static constexpr size_t   inline_capacity      = size_t(1) << inline_log2_capacity;
+    entry *  m_entries = nullptr;  // `nullptr` until the first insertion
+    size_t   m_mask    = 0;
+    unsigned m_shift   = 0;        // `64 - log2(capacity)`
+    size_t   m_size    = 0;
+    entry    m_inline[inline_capacity];
 
-    static size_t hash(lean_object * k, size_t offset) {
-        uint64_t h = (static_cast<uint64_t>(reinterpret_cast<uintptr_t>(k)) >> 3) ^ (static_cast<uint64_t>(offset) << 40);
-        h ^= h >> 33;
-        h *= 0xff51afd7ed558ccdULL;
-        h ^= h >> 33;
-        return static_cast<size_t>(h);
+    /* Fibonacci hashing: the high bits of the product depend on all bits of the key, which matters
+       as objects of the same size are allocated at a fixed stride. */
+    static size_t index(lean_object * k, size_t offset, unsigned shift) {
+        uint64_t x = (static_cast<uint64_t>(reinterpret_cast<uintptr_t>(k)) >> 3) + (static_cast<uint64_t>(offset) << 47);
+        return static_cast<size_t>((x * 0x9E3779B97F4A7C15ULL) >> shift);
     }
 
-    void insert_new(entry * entries, size_t mask, lean_object * k, size_t offset, lean_object * v) {
-        size_t i = hash(k, offset) & mask;
+    static void insert_new(entry * entries, size_t mask, unsigned shift, lean_object * k, size_t offset, lean_object * v) {
+        size_t i = index(k, offset, shift);
         while (entries[i].m_key != nullptr)
             i = (i + 1) & mask;
         entries[i].m_key    = k;
@@ -66,15 +67,17 @@ class replace_cache {
     void grow() {
         size_t old_cap   = m_mask + 1;
         size_t new_cap   = old_cap * 2;
+        unsigned shift   = m_shift - 1;
         entry * old      = m_entries;
         entry * entries  = alloc_entries(new_cap);
         for (size_t i = 0; i < old_cap; i++) {
             if (old[i].m_key != nullptr)
-                insert_new(entries, new_cap - 1, old[i].m_key, old[i].m_offset, old[i].m_value);
+                insert_new(entries, new_cap - 1, shift, old[i].m_key, old[i].m_offset, old[i].m_value);
         }
         free_entries(old, old_cap);
         m_entries = entries;
         m_mask    = new_cap - 1;
+        m_shift   = shift;
     }
 
 public:
@@ -95,7 +98,7 @@ public:
     lean_object * find(lean_object * k, size_t offset) const {
         if (m_entries == nullptr)
             return nullptr;
-        size_t i = hash(k, offset) & m_mask;
+        size_t i = index(k, offset, m_shift);
         while (true) {
             entry const & e = m_entries[i];
             if (e.m_key == k && e.m_offset == offset)
@@ -112,11 +115,12 @@ public:
             std::memset(static_cast<void *>(m_inline), 0, sizeof(m_inline));
             m_entries = m_inline;
             m_mask    = inline_capacity - 1;
+            m_shift   = 64 - inline_log2_capacity;
         } else if (2 * (m_size + 1) > m_mask + 1) {
             grow();
         }
         lean_inc(v);
-        insert_new(m_entries, m_mask, k, offset, v);
+        insert_new(m_entries, m_mask, m_shift, k, offset, v);
         m_size++;
     }
 };
@@ -150,7 +154,11 @@ class replace_rec_fn {
             shared = true;
         }
         if (optional<expr> r = call_f(e, offset)) {
-            return save_result(e, offset, std::move(*r), shared);
+            /* Callbacks are expected to be cheap when they decide a subterm without recursion and
+               leave it unchanged (e.g., a subterm without loose bound variables in `instantiate`):
+               evaluating them again on the next occurrence is cheaper than caching the result. */
+            bool cache_it = shared && !is_eqp(*r, e);
+            return save_result(e, offset, std::move(*r), cache_it);
         } else {
             switch (e.kind()) {
             case expr_kind::Const: case expr_kind::Sort:
