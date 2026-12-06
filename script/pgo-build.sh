@@ -103,6 +103,10 @@ echo "== [3/4] merging profiles into $PROF"
 "$PROFDATA" merge -o "$PROF" "$RAW"/*.profraw
 
 echo "== [4/4] optimized build in $ROOT/pgo-use"
+# Neither make nor Lake tracks the contents of the profile, only the unchanged `-fprofile-use` flag, so
+# objects of an earlier optimized build would be reused with a stale profile (and ThinLTO then fails on
+# conflicting `ProfileSummary` module flags): always build the optimized stage 1 from scratch.
+rm -rf "$ROOT/pgo-use"
 LTO_LDFLAGS="-flto=thin -Wl,--lto-O3 -Wl,--thinlto-jobs=$LTO_JOBS"
 # BOLT needs the relocations in the output to rearrange functions
 [[ "$BOLT" == 1 ]] && LTO_LDFLAGS="$LTO_LDFLAGS -Wl,--emit-relocs"
