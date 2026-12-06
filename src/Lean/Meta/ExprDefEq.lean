@@ -242,6 +242,8 @@ def isEtaUnassignedMVar (e : Expr) : MetaM Bool := do
   | _   => pure false
 
 private def trySynthPending (e : Expr) : MetaM Bool := do
+  if !e.hasExprMVar then
+    return false
   let mvarId? ← getStuckMVar? e
   match mvarId? with
   | some mvarId => Meta.synthPending mvarId
@@ -348,6 +350,8 @@ private def isDefEqArgsFirstPass
           -- `a₂` have the same type, so they're defeq in any case.
           -- See comment at `isAbstractedUnassignedMVar`.
           continue
+      if !a₁.hasExprMVar && !a₂.hasExprMVar && !a₁.isMData && a₁ == a₂ then
+        continue
       postponedImplicit := postponedImplicit.push i
   return .ok postponedImplicit postponedHO
 
@@ -2166,13 +2170,20 @@ where
 private def isDefEqApp (t s : Expr) : MetaM Bool := do
   let tFn := t.getAppFn
   let sFn := s.getAppFn
-  if tFn.isConst && sFn.isConst && tFn.constName! == sFn.constName! then
-    /- See comment at `tryHeuristic` explaining why we process arguments before universe levels. -/
-    if (← checkpointDefEq (isDefEqArgs tFn t.getAppArgs s.getAppArgs <&&> isListLevelDefEqAux tFn.constLevels! sFn.constLevels!)) then
+  if tFn.isConst && sFn.isConst then
+    if t.getAppNumArgs != s.getAppNumArgs then
+      isDefEqOnFailure t s
+    else if tFn.constName! == sFn.constName! then
+      /- See comment at `tryHeuristic` explaining why we process arguments before universe levels. -/
+      if (← checkpointDefEq (isDefEqArgs tFn t.getAppArgs s.getAppArgs <&&> isListLevelDefEqAux tFn.constLevels! sFn.constLevels!)) then
+        return true
+      else
+        isDefEqOnFailure t s
+    else if (← checkpointDefEq (Meta.isExprDefEqAux tFn sFn <&&> isDefEqArgs tFn t.getAppArgs s.getAppArgs)) then
       return true
     else
       isDefEqOnFailure t s
-  else if (← checkpointDefEq (Meta.isExprDefEqAux tFn s.getAppFn <&&> isDefEqArgs tFn t.getAppArgs s.getAppArgs)) then
+  else if (← checkpointDefEq (Meta.isExprDefEqAux tFn sFn <&&> isDefEqArgs tFn t.getAppArgs s.getAppArgs)) then
     return true
   else
     isDefEqOnFailure t s
@@ -2274,11 +2285,16 @@ private def cacheResult (keyInfo : DefEqCacheKeyInfo) (result : Bool) : MetaM Un
     let key ← mkDefEqCacheKey (← instantiateMVars key.lhs) (← instantiateMVars key.rhs)
     modifyDefEqTransientCache fun c => c.insert key result
 
-private def whnfCoreAtDefEq (e : Expr) : MetaM Expr := do
-  if backward.isDefEq.lazyWhnfCore.get (← getOptions) then
-    withConfig (fun ctx => { ctx with proj := .yesWithDeltaI }) <| whnfCore e
-  else
-    whnfCore e
+@[inline] private def whnfCoreAtDefEq (e : Expr) : MetaM Expr := do
+  match e with
+  | .const .. | .sort .. | .lit .. | .lam .. | .forallE .. | .bvar .. => return e
+  | _ =>
+    if (← getConfig).proj == .yesWithDeltaI then
+      whnfCore e
+    else if backward.isDefEq.lazyWhnfCore.get (← getOptions) then
+      withConfig (fun ctx => { ctx with proj := .yesWithDeltaI }) <| whnfCore e
+    else
+      whnfCore e
 
 set_option compiler.ignoreBorrowAnnotation true in
 @[export lean_is_expr_def_eq]
