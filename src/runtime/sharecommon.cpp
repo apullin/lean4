@@ -36,7 +36,7 @@ extern "C" LEAN_EXPORT uint64_t lean_sharecommon_hash(b_obj_arg o) {
     size_t header_sz = sizeof(lean_object);
     uint8_t tag = lean_ptr_tag(o);
     if (tag == LeanMPZ) {
-        return hash(tag, mpz_value(o).hash());
+        return hash(tag, mpz_value(o).hash64());
     } else {
         // hash relevant parts of the header
         unsigned init = hash(tag, lean_ptr_other(o));
